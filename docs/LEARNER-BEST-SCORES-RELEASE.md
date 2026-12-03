@@ -77,3 +77,24 @@ explicit export overflow remain in place.
 Release uses a source/web/database backup, an API-only reload and web publishing.
 Verify unchanged protected configuration hashes and voice-agent PID/restart count.
 Production deployment and live verification are recorded after release below.
+
+## Production release — 3 December 2026
+
+- Deployed application revision `90e8e490f8d628addf84e6b142447687b802b4ff`
+  at 20:09:48 IST from branch `codex/learner-best-scores`, fast-forwarded to main.
+- Source, web and database backup:
+  `/home/ubuntu/spashtai-backups/learner-best-scores-90e8e490-2026-12-03T14-38-04-509Z`.
+- No pending migrations; 76 existing migrations applied. API online after reload
+  (PID 4110886, restart count 217). Voice agent unchanged (PID 1891190,
+  restart count 99). Protected runtime, migration and LiveKit files unchanged.
+- Public API and Excel checks passed for all 376 current KLSVDIT learners.
+  Excel includes 376 learner rows, separate numeric best scores/scored counts,
+  and frozen learner identity columns. Seventeen learners have eligible Elevate
+  scores in this period; none has an eligible Replay score.
+- An actual reported Elevate best score matched the existing session result API.
+  Product filters, dashboard score fields, learner access denial (403), public
+  health and AI interpretation (`ready/feature_usage`) passed.
+- Live browser verified grouped feature columns, score coverage and best-attempt
+  date dialog. Screenshot: `/private/tmp/spasht-best-scores-live.jpg`.
+- Live checks were read-only apart from normal content-free reporting audits;
+  no learner records or saved reports were created or changed.
