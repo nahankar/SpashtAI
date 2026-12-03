@@ -8,7 +8,7 @@ import { fieldQuerySchema, resolveFieldSelections, fieldMemberQuery, fieldMember
 
 type Scope = Awaited<ReturnType<typeof establishWorkspace>>
 
-export const WORKSPACE_PRODUCTS = ['elevate', 'replay', 'interviews'] as const
+export const WORKSPACE_PRODUCTS = ['elevate', 'interviews', 'replay', 'prepare'] as const
 export type WorkspaceProduct = typeof WORKSPACE_PRODUCTS[number]
 const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/)
 
@@ -87,6 +87,11 @@ function activities(workspaceId: string, f: ResolvedFilters) {
       FROM "ReplaySession" WHERE "workspaceId" = ${workspaceId} AND purpose = 'COMMUNICATION'
       AND ${inRange('createdAt', f)} ${learnerClause(f)}`)
   }
+  if (!f.product || f.product === 'prepare') {
+    parts.push(Prisma.sql`SELECT "userId", day, 'prepare' AS product, NULL::int AS seconds
+      FROM public.workspace_prepare_usage(${workspaceId}, ${f.from}::date, ${f.to}::date, ${f.timeZone})
+      WHERE true ${learnerClause(f)}`)
+  }
   return Prisma.join(parts, ' UNION ALL ')
 }
 
@@ -149,17 +154,8 @@ export async function workspaceDailyActivity(tx: WorkspaceTx, scope: Scope, inpu
 }
 
 export async function workspaceLearnerActivity(tx: WorkspaceTx, scope: Scope, input: unknown) {
-  await asWorkspaceManager(tx, scope)
-  const f = await resolveFilters(tx, scope, input)
-  const rows = await tx.$queryRaw<Array<{ userId: string; product: string; count: bigint; lastDay: string }>>`
-    SELECT "userId", product, count(*) AS count, max(day) AS "lastDay" FROM (${activities(scope.workspace.id, f)}) a GROUP BY "userId", product`
-  const who = await identities(tx, scope.workspace.id, [...new Set(rows.map(row => row.userId))])
-  const learners = [...new Set(rows.map(row => row.userId))].map(userId => {
-    const own = rows.filter(row => row.userId === userId)
-    return { ...who(userId), lastActiveDay: own.map(row => row.lastDay).sort().at(-1) ?? null,
-      ...Object.fromEntries(WORKSPACE_PRODUCTS.map(p => [p, Number(own.find(row => row.product === p)?.count ?? 0)])) }
-  }).sort((a, b) => (b.lastActiveDay ?? '').localeCompare(a.lastActiveDay ?? ''))
-  return { range: presentRange(f), learners }
+  // Dashboard and AI use the same learner counts and exclusions as Feature usage.
+  return workspaceFeatureUsage(tx, scope, input)
 }
 
 /** Current learner practices, one row per saved session; telemetry is never practice usage. */
@@ -174,11 +170,14 @@ export async function workspaceFeatureUsage(tx: WorkspaceTx, scope: Scope, input
   const [counts] = await tx.$queryRaw<Array<{
     features: Array<{ feature: string; practices: number; learners: number }>
     daily: Array<{ day: string; product: string; practices: number }>
-    learners: Array<{ userId: string; practices: number; lastDay: string }>
-  }>>`WITH practices AS MATERIALIZED (
+    learners: Array<{ userId: string; practices: number; elevate: number; interviews: number; replay: number; prepare: number; lastDay: string | null }>
+    totalLearners: number
+  }>>`WITH matching_learners AS MATERIALIZED (
+    SELECT "userId" FROM "WorkspaceMember" WHERE "workspaceId" = ${scope.workspace.id} AND role = 'LEARNER'
+      ${learnerClause(f)}
+  ), practices AS MATERIALIZED (
     SELECT a."userId", a.product, a.day FROM (${activities(scope.workspace.id, f)}) a
-    WHERE (SELECT m.role FROM "WorkspaceMember" m WHERE m."workspaceId" = ${scope.workspace.id}
-      AND m."userId" = a."userId") = 'LEARNER'
+    JOIN matching_learners m ON m."userId" = a."userId"
   ) SELECT
     COALESCE((SELECT jsonb_agg(r ORDER BY r.practices DESC, r.feature) FROM (
       SELECT product AS feature, count(*) AS practices, count(DISTINCT "userId") AS learners
@@ -188,23 +187,31 @@ export async function workspaceFeatureUsage(tx: WorkspaceTx, scope: Scope, input
       SELECT day, product, count(*) AS practices FROM practices GROUP BY day, product
     ) r), '[]'::jsonb) AS daily,
     COALESCE((SELECT jsonb_agg(r ORDER BY r.practices DESC, r."userId") FROM (
-      SELECT "userId", count(*) AS practices, max(day) AS "lastDay" FROM practices
-      GROUP BY "userId" ORDER BY count(*) DESC, "userId" LIMIT ${exporting ? 10001 : 500}
-    ) r), '[]'::jsonb) AS learners`
+      SELECT m."userId", count(p.product) AS practices, max(p.day) AS "lastDay",
+        count(*) FILTER (WHERE p.product='elevate') AS elevate,
+        count(*) FILTER (WHERE p.product='interviews') AS interviews,
+        count(*) FILTER (WHERE p.product='replay') AS replay,
+        count(*) FILTER (WHERE p.product='prepare') AS prepare
+      FROM matching_learners m LEFT JOIN practices p ON p."userId"=m."userId"
+      GROUP BY m."userId" ORDER BY count(p.product) DESC, m."userId" LIMIT ${exporting ? 10001 : 500}
+    ) r), '[]'::jsonb) AS learners,
+    (SELECT count(*)::int FROM matching_learners) AS "totalLearners"`
   const who = await identities(tx, scope.workspace.id, counts.learners.map(row => row.userId))
   return {
     range: presentRange(f),
     features: counts.features,
     days: daysBetween(f.from, f.to).map((d): Record<string, string | number> => ({ day: d,
       ...Object.fromEntries(features.map(feature => [feature, counts.daily.find(row => row.day === d && row.product === feature)?.practices ?? 0])) })),
-    learners: counts.learners.map(row => ({ ...who(row.userId), practices: row.practices, lastActiveDay: row.lastDay })),
+    learners: counts.learners.map(({ userId, lastDay, ...usage }) => ({ ...who(userId), ...usage, lastActiveDay: lastDay })),
+    totalLearners: counts.totalLearners,
+    learnersTruncated: counts.totalLearners > counts.learners.length,
   }
 }
 
 export async function workspaceProgressPulse(tx: WorkspaceTx, scope: Scope, input: unknown, exporting = false) {
   await asWorkspaceManager(tx, scope)
   const f = await resolveFilters(tx, scope, input)
-  if (f.product === 'interviews') throw new WorkspaceError(400, 'PULSE_SOURCE_UNSUPPORTED', 'Progress Pulse covers Elevate and Replay communication practice')
+  if (f.product === 'interviews' || f.product === 'prepare') throw new WorkspaceError(400, 'PULSE_SOURCE_UNSUPPORTED', 'Progress Pulse covers Elevate and Replay communication practice')
   // Communication Pulse only: technical interview grading is reported separately and never mixed in.
   const sources = f.product ? [f.product] : ['elevate', 'replay']
   const base = Prisma.sql`FROM "ProgressPulse" WHERE "workspaceId" = ${scope.workspace.id} AND source IN (${Prisma.join(sources)})

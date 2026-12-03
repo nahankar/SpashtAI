@@ -16,13 +16,15 @@ export interface Overview {
   evaluations: { day: string; used: number; limit: number }
   voice: { inUse: number; limit: number }
 }
-export interface DailyActivity { range: Range; days: Array<{ day: string; activeLearners: number; elevate: number; replay: number; interviews: number; practiceMinutes: number }> }
-export interface LearnerActivity { range: Range; learners: Array<Person & { lastActiveDay: string | null; elevate: number; replay: number; interviews: number }> }
+export interface DailyActivity { range: Range; days: Array<{ day: string; activeLearners: number; elevate: number; replay: number; interviews: number; prepare: number; practiceMinutes: number }> }
+export type LearnerActivity = FeatureUsage
 export interface FeatureUsage {
   range: Range
   features: Array<{ feature: string; practices: number; learners: number }>
   days: Array<Record<string, string | number>>
-  learners: Array<Person & { practices: number; lastActiveDay: string }>
+  learners: Array<Person & { practices: number; elevate: number; interviews: number; replay: number; prepare: number; lastActiveDay: string | null }>
+  totalLearners: number
+  learnersTruncated: boolean
 }
 export interface PulseReport {
   range: Range
@@ -48,14 +50,14 @@ export function OverviewView({ data }: { data: Overview }) {
       <StatCard label="Voice sessions now" value={`${data.voice.inUse} / ${data.voice.limit}`} hint="Concurrent voice capacity" />
     </div>
     <div className="grid gap-3 sm:grid-cols-3">
-      {PRODUCTS.map(p => <StatCard key={p.id} label={`${p.label} practices`} value={data.activity[p.id] ?? 0} />)}
+      {PRODUCTS.map(p => <StatCard key={p.id} label={`${p.label} ${p.id === 'prepare' ? 'journeys' : 'practices'}`} value={data.activity[p.id] ?? 0} />)}
     </div>
   </div>
 }
 
 export function DailyActivityView({ data }: { data: DailyActivity }) {
-  const total = data.days.reduce((sum, d) => sum + d.elevate + d.replay + d.interviews, 0)
-  return <Card><CardHeader><CardTitle className="text-base">Practice by day</CardTitle><CardDescription>Counted on the organization calendar day</CardDescription></CardHeader>
+  const total = data.days.reduce((sum, d) => sum + d.elevate + d.replay + d.interviews + d.prepare, 0)
+  return <Card><CardHeader><CardTitle className="text-base">Usage by day</CardTitle><CardDescription>Saved practices and Prepare journeys, counted on the organization calendar day</CardDescription></CardHeader>
     <CardContent>{total === 0 ? <EmptyState>No practice in this period.</EmptyState> : <div className="h-72">
       <ResponsiveContainer width="100%" height="100%">
         <BarChart data={data.days}>
@@ -69,11 +71,12 @@ export function DailyActivityView({ data }: { data: DailyActivity }) {
 }
 
 export function LearnerActivityView({ data }: { data: LearnerActivity }) {
-  return <Card><CardHeader><CardTitle className="text-base">Learner activity</CardTitle></CardHeader><CardContent>
-    {data.learners.length === 0 ? <EmptyState>No learner practised in this period.</EmptyState> : <Table>
-      <TableHeader><TableRow><TableHead>Learner</TableHead>{PRODUCTS.map(p => <TableHead key={p.id} className="text-right">{p.label}</TableHead>)}<TableHead>Last active</TableHead></TableRow></TableHeader>
+  return <Card><CardHeader><CardTitle className="text-base">Learner feature usage</CardTitle><CardDescription>Elevate, Interviews and Replay count saved practices. Prepare counts saved journeys; new journeys are not yet available in organization workspaces. Learners with zero usage are included.</CardDescription></CardHeader><CardContent>
+    {data.learnersTruncated && <p className="mb-3 text-sm text-muted-foreground">Showing {data.learners.length} of {data.totalLearners} learners. Export to Excel for the full report (up to 10,000 learners).</p>}
+    {data.learners.length === 0 ? <EmptyState>No learners match these filters.</EmptyState> : <Table>
+      <TableHeader><TableRow><TableHead>Learner</TableHead>{PRODUCTS.map(p => <TableHead key={p.id} className="text-right">{p.label}</TableHead>)}<TableHead className="text-right">Total uses</TableHead><TableHead>Last active</TableHead></TableRow></TableHeader>
       <TableBody>{data.learners.map((row, i) => <TableRow key={row.memberId ?? `former-${i}`}><TableCell><Who person={row} /></TableCell>
-        {PRODUCTS.map(p => <TableCell key={p.id} className="text-right tabular-nums">{row[p.id]}</TableCell>)}<TableCell>{row.lastActiveDay ?? '—'}</TableCell></TableRow>)}</TableBody>
+        {PRODUCTS.map(p => <TableCell key={p.id} className="text-right tabular-nums">{row[p.id]}</TableCell>)}<TableCell className="text-right tabular-nums">{row.practices}</TableCell><TableCell>{row.lastActiveDay ?? '—'}</TableCell></TableRow>)}</TableBody>
     </Table>}
   </CardContent></Card>
 }
@@ -81,20 +84,17 @@ export function LearnerActivityView({ data }: { data: LearnerActivity }) {
 export function FeatureUsageView({ data }: { data: FeatureUsage }) {
   const features = [...new Set(data.days.flatMap(d => Object.keys(d).filter(k => k !== 'day')))]
   return <div className="space-y-4">
-    <Card><CardHeader><CardTitle className="text-base">Learner practices by day</CardTitle><CardDescription>Each existing learner practice counts once, on the day it started. Deleted practices, page views, and owner/admin activity are excluded.</CardDescription></CardHeader><CardContent>
+    <LearnerActivityView data={data} />
+    <Card><CardHeader><CardTitle className="text-base">Learner usage by day</CardTitle><CardDescription>Each existing saved practice counts once on the day it started; each Prepare journey counts once on the day it was created. Deleted records, page views, and owner/admin activity are excluded.</CardDescription></CardHeader><CardContent>
       {data.features.length === 0 ? <EmptyState>No learner practices in this period.</EmptyState> : <div className="h-72"><ResponsiveContainer width="100%" height="100%">
         <LineChart data={data.days}><CartesianGrid strokeDasharray="3 3" vertical={false} /><XAxis dataKey="day" tickFormatter={shortDay} fontSize={12} /><YAxis allowDecimals={false} fontSize={12} /><Tooltip /><Legend />
           {features.map((f, i) => <Line key={f} dataKey={f} name={featureLabel(f)} stroke={COLORS[i % COLORS.length]} strokeWidth={2} dot={false} />)}
         </LineChart></ResponsiveContainer></div>}
     </CardContent></Card>
-    <div className="grid gap-4 lg:grid-cols-2">
-      <Card><CardHeader><CardTitle className="text-base">Practices by product</CardTitle></CardHeader><CardContent>{data.features.length === 0 ? <EmptyState>No learner practices.</EmptyState> : <Table>
-        <TableHeader><TableRow><TableHead>Product</TableHead><TableHead className="text-right">Practices</TableHead><TableHead className="text-right">Learners</TableHead></TableRow></TableHeader>
+    <div className="grid gap-4">
+      <Card><CardHeader><CardTitle className="text-base">Usage by product</CardTitle></CardHeader><CardContent>{data.features.length === 0 ? <EmptyState>No learner usage.</EmptyState> : <Table>
+        <TableHeader><TableRow><TableHead>Product</TableHead><TableHead className="text-right">Uses</TableHead><TableHead className="text-right">Learners</TableHead></TableRow></TableHeader>
         <TableBody>{data.features.map(row => <TableRow key={row.feature}><TableCell><Badge variant="secondary">{featureLabel(row.feature)}</Badge></TableCell><TableCell className="text-right tabular-nums">{row.practices}</TableCell><TableCell className="text-right tabular-nums">{row.learners}</TableCell></TableRow>)}</TableBody>
-      </Table>}</CardContent></Card>
-      <Card><CardHeader><CardTitle className="text-base">Most active learners</CardTitle></CardHeader><CardContent>{data.learners.length === 0 ? <EmptyState>No learners practised in this period.</EmptyState> : <Table>
-        <TableHeader><TableRow><TableHead>Learner</TableHead><TableHead className="text-right">Practices</TableHead><TableHead>Last active</TableHead></TableRow></TableHeader>
-        <TableBody>{data.learners.map((row, i) => <TableRow key={row.memberId ?? `former-${i}`}><TableCell><Who person={row} /></TableCell><TableCell className="text-right tabular-nums">{row.practices}</TableCell><TableCell>{row.lastActiveDay}</TableCell></TableRow>)}</TableBody>
       </Table>}</CardContent></Card>
     </div>
   </div>

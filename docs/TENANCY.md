@@ -219,3 +219,12 @@ Prepare navigation is exposed to managers for reviewing existing workspace journ
 only; new Prepare journeys and writes remain disabled in organization workspaces.
 Learner navigation/access is unchanged. Deploy migration
 `20261128090000_workspace_practice_review` before the new application code.
+
+### Learner-wise feature usage
+
+Feature usage, Dashboard learner activity and AI usage reports share a learner
+matrix with Elevate, Interviews, Replay and Prepare columns, including zero-use
+learners. Prepare counts existing saved journeys; the other columns count saved
+practice sessions. Excel export includes each feature separately and preserves
+filters. Apply the additive `20261203090000_workspace_prepare_usage` migration
+before the reporting API. See [release contract and validation](LEARNER-FEATURE-USAGE-RELEASE.md).

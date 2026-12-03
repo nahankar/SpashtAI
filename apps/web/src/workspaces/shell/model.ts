@@ -61,8 +61,9 @@ export interface AnalyticsFilters { days: number; learner?: string; product?: st
 export const PERIODS = [7, 14, 30, 60, 90] as const
 export const PRODUCTS = [
   { id: 'elevate', label: 'Elevate' },
-  { id: 'replay', label: 'Replay' },
   { id: 'interviews', label: 'Interviews' },
+  { id: 'replay', label: 'Replay' },
+  { id: 'prepare', label: 'Prepare' },
 ] as const
 
 export function filterQuery(filters: AnalyticsFilters, extra: Record<string, string | undefined> = {}) {

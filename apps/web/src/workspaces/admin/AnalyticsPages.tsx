@@ -25,7 +25,7 @@ export function WorkspaceDashboard() {
   const daily = useWorkspaceData<DailyActivity>(`${BASE}/activity/daily?${q}`)
   const learners = useWorkspaceData<LearnerActivity>(`${BASE}/activity/learners?${q}`)
   return <div className="space-y-5">
-    <PageHeader title="Dashboard" description={rangeLabel(overview.data?.range) || 'Practice and capacity for this workspace'} />
+    <PageHeader title="Dashboard" description={rangeLabel(overview.data?.range) || 'Practice and capacity for this workspace'} actions={<ExportButton path={`${BASE}/feature-usage/export.xlsx?${q}`} filename="learner-feature-usage.xlsx" />} />
     <FilterBar filters={filters} onChange={setFilters} />
     <ErrorAlert error={overview.error || daily.error || learners.error} />
     {overview.loading && !overview.data ? <Loading /> : overview.data && <OverviewView data={overview.data} />}
@@ -39,7 +39,7 @@ export function WorkspaceFeatureUsage() {
   const q = useFieldQuery(filterQuery(filters))
   const usage = useWorkspaceData<FeatureUsage>(`${BASE}/feature-usage?${q}`)
   return <div className="space-y-5">
-    <PageHeader title="Feature usage" description={rangeLabel(usage.data?.range) || 'Existing learner practices in this workspace'} actions={<ExportButton path={`${BASE}/feature-usage/export.xlsx?${q}`} filename="feature-usage.xlsx" />} />
+    <PageHeader title="Feature usage" description={rangeLabel(usage.data?.range) || 'Learner-wise saved practices and Prepare journeys'} actions={<ExportButton path={`${BASE}/feature-usage/export.xlsx?${q}`} filename="feature-usage.xlsx" />} />
     <FilterBar filters={filters} onChange={setFilters} />
     <ErrorAlert error={usage.error} />
     {usage.loading && !usage.data ? <Loading /> : usage.data && <FeatureUsageView data={usage.data} />}

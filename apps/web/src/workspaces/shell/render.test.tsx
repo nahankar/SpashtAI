@@ -61,7 +61,7 @@ describe('workspace pages', () => {
   })
 
   it('reads empty periods as empty, not as missing data', () => {
-    const days = [{ day: '2026-11-01', activeLearners: 0, elevate: 0, replay: 0, interviews: 0, practiceMinutes: 0 }]
+    const days = [{ day: '2026-11-01', activeLearners: 0, elevate: 0, replay: 0, interviews: 0, prepare: 0, practiceMinutes: 0 }]
     expect(renderToStaticMarkup(<DailyActivityView data={{ range, days }} />)).toContain('No practice in this period')
     expect(renderToStaticMarkup(<ProgressPulseView data={{ range, skills: [], days: [{ day: '2026-11-01', average: null, samples: 0 }], learners: [] }} />)).toContain('No Progress Pulse scores')
     const overview = renderToStaticMarkup(<OverviewView data={{ range, members: { active: 3, invited: 1, suspended: 0, seats: 10 }, activeLearners: 0, activity: {}, evaluations: { day: '2026-11-02', used: 2, limit: 5 }, voice: { inUse: 1, limit: 2 } }} />)

@@ -1929,8 +1929,9 @@
               "type": "string",
               "enum": [
                 "elevate",
+                "interviews",
                 "replay",
-                "interviews"
+                "prepare"
               ]
             }
           },
@@ -2031,8 +2032,9 @@
               "type": "string",
               "enum": [
                 "elevate",
+                "interviews",
                 "replay",
-                "interviews"
+                "prepare"
               ]
             }
           },
@@ -2133,8 +2135,9 @@
               "type": "string",
               "enum": [
                 "elevate",
+                "interviews",
                 "replay",
-                "interviews"
+                "prepare"
               ]
             }
           },
@@ -2184,7 +2187,7 @@
     "/api/workspaces/current/admin/feature-usage": {
       "get": {
         "summary": "Existing learner practices by product, day and learner",
-        "description": "Counts each surviving learner Session (Elevate or Interviews) and ReplaySession once. Discarded/deleted sessions, telemetry events, owner/admin practices and former members are excluded. Membership role is evaluated in this workspace at report time; suspended learners remain included. Started and finished practices both count, dated by startedAt (Replay: createdAt) in the organization time zone. Includes date, product, learner and enrollment field filters; days are zero-filled. No transcripts, answers or recordings. UI shows up to 500 learners; Excel export includes all matching learners up to 10,000 or returns 422 without truncation. This replaces event counts: features contain feature, practices, learners (no action/events); learners contain practices instead of events. Daily values are practice counts.",
+        "description": "Learner by feature usage, including zero-use learners. Elevate, Interviews and Replay count existing saved practice sessions; Prepare counts existing saved journeys, dated when created. Deleted records and owner/admin activity are excluded. Product, learner, date and custom-field filters apply. UI shows at most 500 learners with explicit truncation metadata; Excel includes every matching learner up to 10,000, failing explicitly above the cap.",
         "security": [
           {
             "workspace": []
@@ -2235,8 +2238,9 @@
               "type": "string",
               "enum": [
                 "elevate",
+                "interviews",
                 "replay",
-                "interviews"
+                "prepare"
               ]
             }
           },
@@ -2344,8 +2348,9 @@
               "type": "string",
               "enum": [
                 "elevate",
+                "interviews",
                 "replay",
-                "interviews"
+                "prepare"
               ]
             }
           },
@@ -3895,8 +3900,9 @@
             "nullable": true,
             "enum": [
               "elevate",
+              "interviews",
               "replay",
-              "interviews"
+              "prepare"
             ]
           },
           "skill": {
@@ -4018,7 +4024,9 @@
           "range",
           "features",
           "days",
-          "learners"
+          "learners",
+          "totalLearners",
+          "learnersTruncated"
         ],
         "properties": {
           "range": {
@@ -4040,7 +4048,8 @@
                   "enum": [
                     "elevate",
                     "interviews",
-                    "replay"
+                    "replay",
+                    "prepare"
                   ]
                 },
                 "practices": {
@@ -4077,10 +4086,14 @@
                 "replay": {
                   "type": "integer",
                   "minimum": 0
+                },
+                "prepare": {
+                  "type": "integer",
+                  "minimum": 0
                 }
               }
             },
-            "description": "One row per local day, with practice counts for the selected product or all three products."
+            "description": "One row per organization calendar day. Counts saved practices for Elevate, Interviews and Replay; saved journeys for Prepare."
           },
           "learners": {
             "type": "array",
@@ -4092,7 +4105,11 @@
                 "email",
                 "role",
                 "practices",
-                "lastActiveDay"
+                "lastActiveDay",
+                "elevate",
+                "interviews",
+                "replay",
+                "prepare"
               ],
               "properties": {
                 "memberId": {
@@ -4112,14 +4129,40 @@
                 },
                 "practices": {
                   "type": "integer",
-                  "minimum": 1
+                  "minimum": 0
                 },
                 "lastActiveDay": {
                   "type": "string",
-                  "format": "date"
+                  "format": "date",
+                  "nullable": true
+                },
+                "elevate": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "interviews": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "replay": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "prepare": {
+                  "type": "integer",
+                  "minimum": 0
                 }
               }
             }
+          },
+          "totalLearners": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "All current learner memberships matching filters, including zero usage."
+          },
+          "learnersTruncated": {
+            "type": "boolean",
+            "description": "True when only the first 500 learners are shown. Excel includes up to 10,000 and fails explicitly above that cap."
           }
         }
       }

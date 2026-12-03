@@ -19,7 +19,7 @@ function binary(res: IncomingMessage, done: (error: Error | null, body?: Buffer)
 }
 
 const url = process.env.WORKSPACE_TEST_DATABASE_URL
-if (url && !['postgresql://postgres@127.0.0.1:55443/postgres', 'postgresql://postgres@127.0.0.1:55443/spasht_filters_test', 'postgresql://postgres@127.0.0.1:55443/spasht_usage_test'].includes(url)) throw new Error('Use only the isolated tenancy container and an approved test database')
+if (url && !['postgresql://postgres@127.0.0.1:55443/postgres', 'postgresql://postgres@127.0.0.1:55443/spasht_filters_test', 'postgresql://postgres@127.0.0.1:55443/spasht_usage_test', 'postgresql://postgres@127.0.0.1:55453/postgres'].includes(url)) throw new Error('Use only the isolated tenancy container and an approved test database')
 const suite = url ? describe : describe.skip
 
 const model = vi.hoisted(() => ({ complete: vi.fn<(prompt: string) => Promise<string>>() }))
@@ -46,6 +46,9 @@ suite('organization admin reports and AI Analytics', () => {
   const range = 'from=2026-11-01&to=2026-11-03'
 
   beforeAll(async () => {
+    // Saved rolling-window plans must see the same date as the November fixtures.
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-11-03T12:00:00Z'))
     await prepareWorkspaceTestRole(admin)
     process.env.DATABASE_URL = url!.replace('postgresql://postgres@', 'postgresql://tenancy_test_app@')
     process.env.WORKSPACES_ENABLED = 'true'
@@ -117,6 +120,7 @@ suite('organization admin reports and AI Analytics', () => {
   }, 60000)
 
   afterAll(async () => {
+    vi.useRealTimers()
     const ids = Object.values(users)
     await admin.userFeedback.deleteMany({ where: { userId: { in: ids } } })
     await admin.workspace.deleteMany({ where: { OR: [{ id: { in: [alpha, beta].filter(Boolean) } }, { personalOwnerId: { in: ids } }] } })
@@ -156,7 +160,7 @@ suite('organization admin reports and AI Analytics', () => {
     expect(overview.status).toBe(200)
     expect(overview.body.members.active).toBe(1)
     expect(overview.body.activeLearners).toBe(1)
-    expect(overview.body.activity).toEqual({ elevate: 1, replay: 1, interviews: 1 })
+    expect(overview.body.activity).toEqual({ elevate: 1, replay: 1, interviews: 1, prepare: 0 })
     const daily = await get('admin/activity/daily', cs)
     expect(daily.body.days.reduce((sum: number, r: { elevate: number }) => sum + r.elevate, 0)).toBe(1)
     expect((await get('admin/activity/learners', cs)).body.learners.map((r: { memberId: string }) => r.memberId)).toEqual([members[`${alpha}:learner`]])
@@ -258,8 +262,8 @@ suite('organization admin reports and AI Analytics', () => {
       expect(maximum.status).toBe(200)
       const workbook = new ExcelJS.Workbook(); await workbook.xlsx.load(maximum.body)
       expect(workbook.getWorksheet('Users')!.rowCount).toBe(10001)
-      await admin.session.createMany({ data: capIds.map(userId => ({ userId, workspaceId: cap.id, workspaceKind: 'ORGANIZATION', module: 'elevate' })) })
-      await admin.progressPulse.createMany({ data: capIds.map(userId => ({ userId, workspaceId: cap.id, workspaceKind: 'ORGANIZATION', source: 'elevate', skill: 'clarity', score: 8 })) })
+      await admin.session.createMany({ data: capIds.map(userId => ({ userId, workspaceId: cap.id, workspaceKind: 'ORGANIZATION', module: 'elevate', startedAt: new Date() })) })
+      await admin.progressPulse.createMany({ data: capIds.map(userId => ({ userId, workspaceId: cap.id, workspaceKind: 'ORGANIZATION', source: 'elevate', skill: 'clarity', score: 8, recordedAt: new Date() })) })
       for (const report of ['feature-usage', 'progress-pulse']) {
         const page = await api.get(`/api/workspaces/current/admin/${report}`).set(token(cap.id, 'owner'))
         expect(page.status).toBe(200); expect(page.body.learners).toHaveLength(500)
@@ -270,6 +274,13 @@ suite('organization admin reports and AI Analytics', () => {
         expect(full.getWorksheet('By learner')!.rowCount).toBe(10001)
         if (report === 'feature-usage') expect(full.getWorksheet('By feature')!.rowCount).toBe(2)
       }
+      // A zero-use learner still counts toward the full-report cap.
+      await admin.workspaceMember.create({ data: { workspaceId: cap.id, userId: users.second, role: 'LEARNER', state: 'ACTIVE', acceptedAt: new Date() } })
+      const oversized = await api.get('/api/workspaces/current/admin/feature-usage/export.xlsx').set(token(cap.id, 'owner'))
+      expect(oversized.status).toBe(422)
+      expect(oversized.text).toContain('10,000')
+      const preview = await api.get('/api/workspaces/current/admin/feature-usage').set(token(cap.id, 'owner'))
+      expect(preview.body).toMatchObject({ totalLearners: 10001, learnersTruncated: true })
     } finally {
       await admin.workspace.delete({ where: { id: cap.id } })
       await admin.user.deleteMany({ where: { id: { in: capIds } } })
@@ -281,9 +292,9 @@ suite('organization admin reports and AI Analytics', () => {
     expect(daily.status).toBe(200)
     expect(daily.body.range).toMatchObject({ from: '2026-11-01', to: '2026-11-03', timeZone: tz })
     expect(daily.body.days).toEqual([
-      { day: '2026-11-01', activeLearners: 0, elevate: 0, replay: 0, interviews: 0, practiceMinutes: 0 },
-      { day: '2026-11-02', activeLearners: 1, elevate: 1, replay: 0, interviews: 0, practiceMinutes: 10 },
-      { day: '2026-11-03', activeLearners: 2, elevate: 1, replay: 1, interviews: 1, practiceMinutes: 7 },
+      { day: '2026-11-01', activeLearners: 0, elevate: 0, replay: 0, interviews: 0, prepare: 0, practiceMinutes: 0 },
+      { day: '2026-11-02', activeLearners: 1, elevate: 1, replay: 0, interviews: 0, prepare: 0, practiceMinutes: 10 },
+      { day: '2026-11-03', activeLearners: 2, elevate: 1, replay: 1, interviews: 1, prepare: 0, practiceMinutes: 7 },
     ])
     const beta = await api.get(`/api/workspaces/current/admin/activity/daily?${range}`).set(token(betaId(), 'betaOwner'))
     expect(beta.body.days.map((d: { elevate: number }) => d.elevate)).toEqual([0, 1, 0])
@@ -340,9 +351,9 @@ suite('organization admin reports and AI Analytics', () => {
       expect(current.body.features).toEqual(['elevate', 'interviews', 'replay'].map(feature => ({ feature, practices: 1, learners: 1 })))
       expect(current.body.learners).toEqual([expect.objectContaining({ memberId: members[`${ws.id}:learner`], role: 'LEARNER', practices: 3, lastActiveDay: '2026-11-03' })])
       expect(current.body.days).toEqual([
-        { day: '2026-11-01', elevate: 0, interviews: 0, replay: 0 },
-        { day: '2026-11-02', elevate: 1, interviews: 1, replay: 0 },
-        { day: '2026-11-03', elevate: 0, interviews: 0, replay: 1 },
+        { day: '2026-11-01', elevate: 0, interviews: 0, replay: 0, prepare: 0 },
+        { day: '2026-11-02', elevate: 1, interviews: 1, replay: 0, prepare: 0 },
+        { day: '2026-11-03', elevate: 0, interviews: 0, replay: 1, prepare: 0 },
       ])
       const selected = await get('&product=interviews')
       expect(selected.body.features).toEqual([{ feature: 'interviews', practices: 1, learners: 1 }])
@@ -353,9 +364,9 @@ suite('organization admin reports and AI Analytics', () => {
       expect(exported.status).toBe(200)
       const workbook = new ExcelJS.Workbook(); await workbook.xlsx.load(exported.body)
       expect(workbook.getWorksheet('By feature')!.getSheetValues().slice(1)).toEqual([
-        [undefined, 'Feature', 'Practices', 'Learners'], ...['elevate', 'interviews', 'replay'].map(feature => [undefined, feature, 1, 1]),
+        [undefined, 'Feature', 'Uses', 'Learners'], ...['elevate', 'interviews', 'replay'].map(feature => [undefined, feature, 1, 1]),
       ])
-      expect(workbook.getWorksheet('By learner')!.getRow(2).getCell(4).value).toBe(3)
+      expect(workbook.getWorksheet('By learner')!.getRow(2).getCell(8).value).toBe(3)
       expect(workbook.getWorksheet('Daily')!.rowCount).toBe(4)
       expect(JSON.stringify(workbook.getWorksheet('Report details')!.getSheetValues())).toContain('Counting rule')
       await admin.session.deleteMany({ where: { id: { in: [deletedElevate.id, deletedInterview.id] } } })
@@ -367,8 +378,80 @@ suite('organization admin reports and AI Analytics', () => {
       await admin.workspaceMember.update({ where: { id: members[`${ws.id}:learner`] }, data: { state: 'ACTIVE', role: 'ADMIN' } })
       const empty = await get()
       expect(empty.body.features).toEqual([]); expect(empty.body.learners).toEqual([])
-      expect(empty.body.days).toEqual(current.body.days.map((row: { day: string }) => ({ day: row.day, elevate: 0, interviews: 0, replay: 0 })))
+      expect(empty.body.days).toEqual(current.body.days.map((row: { day: string }) => ({ day: row.day, elevate: 0, interviews: 0, replay: 0, prepare: 0 })))
     } finally { await admin.workspace.delete({ where: { id: ws.id } }) }
+  })
+
+  it('includes zero-use learners, counts saved Prepare journeys once, exports each feature, and isolates journey content', async () => {
+    const ws = await admin.workspace.create({ data: { kind: 'ORGANIZATION', name: 'Learner feature report', slug: `${tag}-matrix`, timeZone: tz } })
+    const membership: Record<string, string> = {}
+    try {
+      for (const [who, role] of [['owner', 'OWNER'], ['admin', 'ADMIN'], ['learner', 'LEARNER'], ['second', 'LEARNER']] as const) {
+        membership[who] = (await admin.workspaceMember.create({ data: { workspaceId: ws.id, userId: users[who], role, state: 'ACTIVE', acceptedAt: new Date(),
+          enrollmentResponses: { department: who === 'second' ? 'ECE' : 'CS' } } })).id
+        members[`${ws.id}:${who}`] = membership[who]
+      }
+      await admin.workspace.update({ where: { id: ws.id }, data: { enrollmentSettings: { fields: [
+        { id: 'department', label: 'Department', type: 'dropdown', required: false, options: ['CS', 'ECE'], filterable: true },
+      ], email: {} } } })
+      const data = { workspaceId: ws.id, workspaceKind: 'ORGANIZATION' as const, userId: users.learner }
+      await admin.session.createMany({ data: [
+        { ...data, module: 'elevate', startedAt: at('2026-11-01T11:00:00Z') },
+        { ...data, module: 'interview', purpose: 'INTERVIEW', startedAt: at('2026-11-02T12:00:00Z') },
+      ] })
+      await admin.replaySession.create({ data: { ...data, meetingType: 'standup', userRole: 'host', createdAt: at('2026-11-01T11:00:00Z') } })
+      const journey = await admin.preparation.create({ data: { ...data, title: 'SECRET-JOURNEY', createdAt: at('2026-11-01T11:00:00Z'),
+        stages: { create: { type: 'TECHNICAL', name: 'SECRET-STAGE', sequence: 1 } } } })
+      await admin.preparation.createMany({ data: [
+        { ...data, title: 'SECRET-FUTURE', createdAt: at('2026-12-01T00:00:00Z') },
+        { ...data, userId: users.owner, title: 'SECRET-STAFF', createdAt: at('2026-11-01T11:00:00Z') },
+        { ...data, workspaceId: beta, title: 'SECRET-FOREIGN', createdAt: at('2026-11-01T11:00:00Z') },
+      ] })
+      await admin.featureUsage.createMany({ data: Array.from({ length: 4 }, () => ({ ...data, feature: 'prepare', action: 'journey_viewed', timestamp: at('2026-11-01T11:00:00Z') })) })
+      const get = (extra = '') => api.get(`/api/workspaces/current/admin/feature-usage?${range}${extra}`).set(token(ws.id, 'owner'))
+      const response = await get()
+      expect(response.status).toBe(200)
+      expect(response.body).toMatchObject({ totalLearners: 2, learnersTruncated: false, learners: [
+        { memberId: membership.learner, elevate: 1, interviews: 1, replay: 1, prepare: 1, practices: 4, lastActiveDay: '2026-11-03' },
+        { memberId: membership.second, elevate: 0, interviews: 0, replay: 0, prepare: 0, practices: 0, lastActiveDay: null },
+      ] })
+      expect(response.body.days[1]).toMatchObject({ day: '2026-11-02', prepare: 1 })
+      expect(JSON.stringify(response.body)).not.toContain('SECRET')
+      const dashboard = await api.get(`/api/workspaces/current/admin/activity/learners?${range}`).set(token(ws.id, 'admin'))
+      expect(dashboard.body).toEqual(response.body)
+      expect((await get('&field=department:ECE')).body.learners).toEqual([expect.objectContaining({ memberId: membership.second, practices: 0 })])
+      expect((await get(`&learner=${membership.learner}&product=prepare`)).body.learners).toEqual([expect.objectContaining({ elevate: 0, interviews: 0, replay: 0, prepare: 1, practices: 1 })])
+      expect((await get(`&learner=${membership.owner}`)).body.learners).toEqual([])
+      for (const query of ['', '&product=prepare', '&field=department:ECE']) {
+        const expected = (await get(query)).body.learners
+        const exported = await api.get(`/api/workspaces/current/admin/feature-usage/export.xlsx?${range}${query}`).set(token(ws.id, 'owner')).buffer(true).parse(binary)
+        expect(exported.status).toBe(200)
+        const workbook = new ExcelJS.Workbook(); await workbook.xlsx.load(exported.body)
+        expect(workbook.getWorksheet('By learner')!.getSheetValues().slice(1)).toEqual([
+          [undefined, 'Learner', 'Email', 'Role', 'Elevate', 'Interviews', 'Replay', 'Prepare', 'Total uses', 'Last active day'],
+          ...expected.map((r: { name: string; email: string; role: string; elevate: number; interviews: number; replay: number; prepare: number; practices: number; lastActiveDay: string | null }) =>
+            [undefined, r.name, r.email, r.role, r.elevate, r.interviews, r.replay, r.prepare, r.practices, ...(r.lastActiveDay ? [r.lastActiveDay] : [])]),
+        ])
+        expect(JSON.stringify(workbook.model)).not.toContain('SECRET')
+      }
+      // Even direct function calls under the restricted role recheck actor, workspace and manager mode.
+      await admin.$transaction(async tx => {
+        await tx.$executeRawUnsafe('SET LOCAL ROLE tenancy_test_app')
+        await tx.$executeRaw`SELECT set_config('app.workspace_id', ${ws.id}, true), set_config('app.workspace_actor_id', ${users.owner}, true), set_config('app.workspace_reader', 'manager', true)`
+        const usage = (workspaceId: string) => tx.$queryRaw`SELECT * FROM public.workspace_prepare_usage(${workspaceId}, '2026-11-01'::date, '2026-11-03'::date, ${tz})`
+        expect(await usage(ws.id)).toEqual([{ userId: users.learner, day: '2026-11-02' }])
+        expect(await usage(beta)).toEqual([])
+        expect(await tx.preparation.findMany({ where: { userId: users.learner } })).toEqual([])
+        await tx.$executeRaw`SELECT set_config('app.workspace_actor_id', ${users.learner}, true)`
+        expect(await usage(ws.id)).toEqual([])
+      })
+      await admin.preparation.delete({ where: { id: journey.id } })
+      expect((await get()).body.learners[0]).toMatchObject({ elevate: 1, interviews: 1, replay: 1, prepare: 0, practices: 3 })
+      expect((await get()).body.features.some((r: { feature: string }) => r.feature === 'prepare')).toBe(false)
+    } finally {
+      await admin.preparation.deleteMany({ where: { workspaceId: beta, title: 'SECRET-FOREIGN' } })
+      await admin.workspace.delete({ where: { id: ws.id } })
+    }
   })
 
   it('reports Pulse, usage and overview without raw content', async () => {
