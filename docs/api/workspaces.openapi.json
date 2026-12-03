@@ -2187,7 +2187,7 @@
     "/api/workspaces/current/admin/feature-usage": {
       "get": {
         "summary": "Existing learner practices by product, day and learner",
-        "description": "Learner by feature usage, including zero-use learners. Elevate, Interviews and Replay count existing saved practice sessions; Prepare counts existing saved journeys, dated when created. Deleted records and owner/admin activity are excluded. Product, learner, date and custom-field filters apply. UI shows at most 500 learners with explicit truncation metadata; Excel includes every matching learner up to 10,000, failing explicitly above the cap.",
+        "description": "Learner by feature usage, including zero-use learners. Elevate, Interviews and Replay count existing saved practice sessions; Prepare counts existing saved journeys, dated when created. Deleted records and owner/admin activity are excluded. Product, learner, date and custom-field filters apply. UI shows at most 500 learners with explicit truncation metadata; Excel includes every matching learner up to 10,000, failing explicitly above the cap. Includes best valid overall communication scores (/10), distinct scored-attempt counts and best-attempt dates for Elevate and Replay. Pending, failed, unassessed, deleted and unfinished attempts are not scored. Speaker-unconfirmed or stale Replay assessments are not scored. Excel has separate numeric attempts, best-score and scored-attempt columns; missing scores are not zero.",
         "security": [
           {
             "workspace": []
@@ -4109,7 +4109,8 @@
                 "elevate",
                 "interviews",
                 "replay",
-                "prepare"
+                "prepare",
+                "scores"
               ],
               "properties": {
                 "memberId": {
@@ -4151,6 +4152,22 @@
                 "prepare": {
                   "type": "integer",
                   "minimum": 0
+                },
+                "scores": {
+                  "type": "object",
+                  "required": [
+                    "elevate",
+                    "replay"
+                  ],
+                  "properties": {
+                    "elevate": {
+                      "$ref": "#/components/schemas/WorkspaceScoreSummary"
+                    },
+                    "replay": {
+                      "$ref": "#/components/schemas/WorkspaceScoreSummary"
+                    }
+                  },
+                  "description": "Current Elevate and Replay session-level scores only. Interviews has answer-level technical feedback, not an overall numeric score; Prepare journeys have no score. Neither is assigned a synthetic score."
                 }
               }
             }
@@ -4163,6 +4180,34 @@
           "learnersTruncated": {
             "type": "boolean",
             "description": "True when only the first 500 learners are shown. Excel includes up to 10,000 and fails explicitly above that cap."
+          }
+        }
+      },
+      "WorkspaceScoreSummary": {
+        "type": "object",
+        "required": [
+          "bestScore",
+          "scoredAttempts",
+          "bestAttemptDay"
+        ],
+        "properties": {
+          "bestScore": {
+            "type": "number",
+            "nullable": true,
+            "minimum": 0,
+            "maximum": 10,
+            "description": "Highest valid overall communication score from one completed, retained attempt started in the selected period. Null when no scored attempt exists."
+          },
+          "scoredAttempts": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of distinct completed attempts with valid current scores; never a count of skills or analyses."
+          },
+          "bestAttemptDay": {
+            "type": "string",
+            "format": "date",
+            "nullable": true,
+            "description": "Organization calendar day of the highest-scoring attempt; latest day breaks equal-score ties."
           }
         }
       }

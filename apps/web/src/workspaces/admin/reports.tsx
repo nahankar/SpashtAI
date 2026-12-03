@@ -1,7 +1,10 @@
+import { useState } from 'react'
 import { Bar, BarChart, CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { Button } from '@/components/ui/button'
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { PULSE_SKILL_BLOCKS } from '@/lib/pulse-skills'
 import { featureLabel, PRODUCTS } from '../shell/model'
 import { EmptyState, StatCard } from './parts'
@@ -18,11 +21,15 @@ export interface Overview {
 }
 export interface DailyActivity { range: Range; days: Array<{ day: string; activeLearners: number; elevate: number; replay: number; interviews: number; prepare: number; practiceMinutes: number }> }
 export type LearnerActivity = FeatureUsage
+export interface ScoreSummary { bestScore: number | null; scoredAttempts: number; bestAttemptDay: string | null }
+type ScoredFeature = 'elevate' | 'replay'
+type LearnerUsage = Person & { practices: number; elevate: number; interviews: number; replay: number; prepare: number; lastActiveDay: string | null;
+  scores: Record<ScoredFeature, ScoreSummary> }
 export interface FeatureUsage {
   range: Range
   features: Array<{ feature: string; practices: number; learners: number }>
   days: Array<Record<string, string | number>>
-  learners: Array<Person & { practices: number; elevate: number; interviews: number; replay: number; prepare: number; lastActiveDay: string | null }>
+  learners: LearnerUsage[]
   totalLearners: number
   learnersTruncated: boolean
 }
@@ -71,14 +78,44 @@ export function DailyActivityView({ data }: { data: DailyActivity }) {
 }
 
 export function LearnerActivityView({ data }: { data: LearnerActivity }) {
-  return <Card><CardHeader><CardTitle className="text-base">Learner feature usage</CardTitle><CardDescription>Elevate, Interviews and Replay count saved practices. Prepare counts saved journeys; new journeys are not yet available in organization workspaces. Learners with zero usage are included.</CardDescription></CardHeader><CardContent>
+  const [selected, setSelected] = useState<{ row: LearnerUsage; feature: ScoredFeature } | null>(null)
+  return <><Card><CardHeader><CardTitle className="text-base">Learner feature usage</CardTitle><CardDescription>Attempts count saved practices; Prepare counts saved journeys. Best scores (/10) use valid, completed Elevate and Replay attempts in this period. Interviews has no overall score; Prepare scoring is N/A. Learners with zero usage are included.</CardDescription></CardHeader><CardContent>
     {data.learnersTruncated && <p className="mb-3 text-sm text-muted-foreground">Showing {data.learners.length} of {data.totalLearners} learners. Export to Excel for the full report (up to 10,000 learners).</p>}
-    {data.learners.length === 0 ? <EmptyState>No learners match these filters.</EmptyState> : <Table>
-      <TableHeader><TableRow><TableHead>Learner</TableHead>{PRODUCTS.map(p => <TableHead key={p.id} className="text-right">{p.label}</TableHead>)}<TableHead className="text-right">Total uses</TableHead><TableHead>Last active</TableHead></TableRow></TableHeader>
+    {data.learners.length === 0 ? <EmptyState>No learners match these filters.</EmptyState> : <Table className="min-w-[960px]">
+      <TableHeader><TableRow><TableHead rowSpan={2}>Learner</TableHead>{PRODUCTS.map(p => <TableHead key={p.id} colSpan={2} className="text-center">{p.label}</TableHead>)}<TableHead rowSpan={2} className="text-right">Total uses</TableHead><TableHead rowSpan={2}>Last active</TableHead></TableRow>
+        <TableRow>{PRODUCTS.map(p => <FeatureHeaders key={p.id} prepare={p.id === 'prepare'} scored={p.id === 'elevate' || p.id === 'replay'} />)}</TableRow>
+      </TableHeader>
       <TableBody>{data.learners.map((row, i) => <TableRow key={row.memberId ?? `former-${i}`}><TableCell><Who person={row} /></TableCell>
-        {PRODUCTS.map(p => <TableCell key={p.id} className="text-right tabular-nums">{row[p.id]}</TableCell>)}<TableCell className="text-right tabular-nums">{row.practices}</TableCell><TableCell>{row.lastActiveDay ?? '—'}</TableCell></TableRow>)}</TableBody>
+        {PRODUCTS.map(p => <FeatureCells key={p.id} row={row} feature={p.id} onSelect={feature => setSelected({ row, feature })} />)}
+        <TableCell className="text-right tabular-nums">{row.practices}</TableCell><TableCell className="whitespace-nowrap">{row.lastActiveDay ?? '—'}</TableCell></TableRow>)}</TableBody>
     </Table>}
+    <p className="mt-3 text-xs text-muted-foreground">Not scored: attempts without a valid completed assessment. Interviews has answer-level technical feedback, without an overall score. Prepare journey scores are not applicable; new journeys remain unavailable in organization workspaces.</p>
   </CardContent></Card>
+    <Dialog open={selected !== null} onOpenChange={open => { if (!open) setSelected(null) }}>
+      {selected && <DialogContent><DialogHeader><DialogTitle>{selected.row.name} · Best {featureLabel(selected.feature)} score</DialogTitle>
+        <DialogDescription>Highest valid overall communication score from one completed attempt in the selected period.</DialogDescription></DialogHeader>
+        <div className="space-y-3"><p className="text-3xl font-semibold tabular-nums">{selected.row.scores[selected.feature].bestScore?.toFixed(1)} <span className="text-base text-muted-foreground">/ 10</span></p>
+          <p className="text-sm">Attempt date: {selected.row.scores[selected.feature].bestAttemptDay} · {data.range.timeZone}</p>
+          <p className="text-sm">{selected.row.scores[selected.feature].scoredAttempts} of {selected.row[selected.feature]} attempts scored</p>
+          <p className="text-xs text-muted-foreground">Period: {data.range.from} to {data.range.to}. Equal best scores use the latest attempt date.</p>
+        </div>
+      </DialogContent>}
+    </Dialog>
+  </>
+}
+
+function FeatureHeaders({ prepare, scored }: { prepare: boolean; scored: boolean }) {
+  return <><TableHead className="text-right">{prepare ? 'Journeys' : 'Attempts'}</TableHead><TableHead className="text-right whitespace-nowrap">{scored ? 'Best /10' : 'Best'}</TableHead></>
+}
+
+function FeatureCells({ row, feature, onSelect }: { row: LearnerUsage; feature: typeof PRODUCTS[number]['id']; onSelect: (feature: ScoredFeature) => void }) {
+  const summary = feature === 'elevate' || feature === 'replay' ? row.scores[feature] : null
+  return <><TableCell className="text-right tabular-nums">{row[feature]}</TableCell><TableCell className="text-right">
+    {summary && summary.bestScore !== null && (feature === 'elevate' || feature === 'replay')
+      ? <><Button variant="link" className="h-auto p-0 tabular-nums" aria-label={`${row.name}: best ${featureLabel(feature)} score ${summary.bestScore.toFixed(1)} out of 10`} onClick={() => onSelect(feature)}>{summary.bestScore.toFixed(1)}</Button>
+        <span className="block whitespace-nowrap text-xs text-muted-foreground">{summary.scoredAttempts} scored</span></>
+      : <span className="whitespace-nowrap text-xs text-muted-foreground" aria-label={feature === 'interviews' ? 'No overall interview score' : feature === 'prepare' ? 'Journey scoring is not applicable' : undefined}>{feature === 'prepare' ? 'N/A' : summary && row[feature] > 0 ? 'Not scored' : '—'}</span>}
+  </TableCell></>
 }
 
 export function FeatureUsageView({ data }: { data: FeatureUsage }) {

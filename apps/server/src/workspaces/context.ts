@@ -15,8 +15,8 @@ async function actorContext(tx: WorkspaceTx, actorId: string) {
 }
 
 /** All context is LOCAL to this transaction, including resets on a reused pooled connection. */
-export function withWorkspaceActor<T>(actorId: string, work: (tx: WorkspaceTx) => Promise<T>) {
-  return prisma.$transaction(async tx => { await actorContext(tx, actorId); return work(tx) })
+export function withWorkspaceActor<T>(actorId: string, work: (tx: WorkspaceTx) => Promise<T>, options?: { timeout?: number; isolationLevel?: Prisma.TransactionIsolationLevel }) {
+  return prisma.$transaction(async tx => { await actorContext(tx, actorId); return work(tx) }, options)
 }
 
 export function withPlatformWorkspaceAdmin<T>(actorId: string, work: (tx: WorkspaceTx) => Promise<T>) {
@@ -51,7 +51,7 @@ export async function establishWorkspace(tx: WorkspaceTx, actorId: string, slug:
 export function withWorkspaceAccess<T>(
   claims: WorkspaceTokenPayload,
   work: (tx: WorkspaceTx, scope: Awaited<ReturnType<typeof establishWorkspace>>) => Promise<T>,
-  options: { lockWorkspace?: boolean } = {},
+  options: { lockWorkspace?: boolean; timeoutMs?: number; consistentSnapshot?: boolean } = {},
 ) {
   return withWorkspaceActor(claims.userId, async tx => {
     // Membership id prevents an old token from surviving deletion and re-enrollment.
@@ -72,7 +72,7 @@ export function withWorkspaceAccess<T>(
     if (scope.member.id !== claims.membershipId || scope.member.state !== 'ACTIVE') throw new WorkspaceError(403, 'MEMBERSHIP_INACTIVE', 'Your workspace membership is no longer active')
     requireWorkspaceMethod(scope.workspace, claims.authMethod)
     return work(tx, scope)
-  })
+  }, { timeout: options.timeoutMs, isolationLevel: options.consistentSnapshot ? 'RepeatableRead' : undefined })
 }
 
 /** Membership, seat and invitation mutations serialize on the Workspace row. */

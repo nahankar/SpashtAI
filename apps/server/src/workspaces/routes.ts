@@ -55,7 +55,7 @@ function workspaceClaims(req: Request) {
 }
 function scoped(
   handler: (tx: Parameters<Parameters<typeof withWorkspaceAccess>[1]>[0], scope: Parameters<Parameters<typeof withWorkspaceAccess>[1]>[1], req: Request) => Promise<unknown>,
-  options: { lockWorkspace?: boolean } = {},
+  options: { lockWorkspace?: boolean; timeoutMs?: number; consistentSnapshot?: boolean } = {},
 ) {
   return route(async req => {
     const claims = workspaceClaims(req)
@@ -64,8 +64,9 @@ function scoped(
 }
 function scopedWrite(
   handler: (tx: Parameters<Parameters<typeof withWorkspaceAccess>[1]>[0], scope: Parameters<Parameters<typeof withWorkspaceAccess>[1]>[1], req: Request) => Promise<unknown>,
+  options: { timeoutMs?: number; consistentSnapshot?: boolean } = {},
 ) {
-  return scoped(handler, { lockWorkspace: true })
+  return scoped(handler, { ...options, lockWorkspace: true })
 }
 workspaceRouter.post('/current/invitations/preview', scoped(async (_tx, scope, req) => {
   requireWorkspaceManager(scope)
@@ -98,7 +99,8 @@ for (const [path, report] of [
 ] as const satisfies ReadonlyArray<readonly [string, ExportReport]>) {
   workspaceRouter.get(path, workspaceAnalyticsLimiter, async (req, res, next) => {
     try {
-      const result = await withWorkspaceAccess(workspaceClaims(req), (tx, scope) => workspaceExport(tx, scope, report, req.query), { lockWorkspace: true })
+      const result = await withWorkspaceAccess(workspaceClaims(req), (tx, scope) => workspaceExport(tx, scope, report, req.query), { lockWorkspace: true,
+        ...(report === 'feature-usage' ? { timeoutMs: 30000, consistentSnapshot: true } : {}) })
       res.setHeader('Cache-Control', 'private, no-store')
       res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
       res.setHeader('Content-Disposition', `attachment; filename="${result.filename}"`)
@@ -108,8 +110,9 @@ for (const [path, report] of [
 }
 workspaceRouter.get('/current/admin/overview', scoped((tx, scope, req) => analytics.workspaceOverview(tx, scope, req.query)))
 workspaceRouter.get('/current/admin/activity/daily', scoped((tx, scope, req) => analytics.workspaceDailyActivity(tx, scope, req.query)))
-workspaceRouter.get('/current/admin/activity/learners', scoped((tx, scope, req) => analytics.workspaceLearnerActivity(tx, scope, req.query)))
-workspaceRouter.get('/current/admin/feature-usage', scoped((tx, scope, req) => analytics.workspaceFeatureUsage(tx, scope, req.query)))
+const scoreReportOptions = { timeoutMs: 30000, consistentSnapshot: true }
+workspaceRouter.get('/current/admin/activity/learners', scoped((tx, scope, req) => analytics.workspaceLearnerActivity(tx, scope, req.query), scoreReportOptions))
+workspaceRouter.get('/current/admin/feature-usage', scoped((tx, scope, req) => analytics.workspaceFeatureUsage(tx, scope, req.query), scoreReportOptions))
 workspaceRouter.get('/current/admin/progress-pulse', scoped((tx, scope, req) => analytics.workspaceProgressPulse(tx, scope, req.query)))
 workspaceRouter.get('/current/admin/feedback', scoped((tx, scope, req) => analytics.workspaceFeedback(tx, scope, req.query)))
 workspaceRouter.post('/current/admin/analytics/interpret', workspaceAnalyticsLimiter, route(async req => {
@@ -124,9 +127,9 @@ workspaceRouter.post('/current/admin/analytics/interpret', workspaceAnalyticsLim
   }
   return withWorkspaceAccess(claims, (tx, scope) => plans.finishWorkspaceInterpret(tx, scope, bound, raw))
 }))
-workspaceRouter.post('/current/admin/analytics/run', scopedWrite((tx, scope, req) => plans.runWorkspacePlan(tx, scope, req.body)))
+workspaceRouter.post('/current/admin/analytics/run', scopedWrite((tx, scope, req) => plans.runWorkspacePlan(tx, scope, req.body), scoreReportOptions))
 workspaceRouter.get('/current/admin/analytics/saved', scoped((tx, scope) => plans.listWorkspacePlans(tx, scope)))
-workspaceRouter.post('/current/admin/analytics/saved/:id/run', scopedWrite((tx, scope, req) => plans.rerunWorkspacePlan(tx, scope, idSchema.parse(req.params.id))))
+workspaceRouter.post('/current/admin/analytics/saved/:id/run', scopedWrite((tx, scope, req) => plans.rerunWorkspacePlan(tx, scope, idSchema.parse(req.params.id)), scoreReportOptions))
 workspaceRouter.patch('/current/admin/analytics/saved/:id', scopedWrite((tx, scope, req) => plans.updateWorkspacePlan(tx, scope, idSchema.parse(req.params.id), req.body)))
 workspaceRouter.delete('/current/admin/analytics/saved/:id', scopedWrite((tx, scope, req) => plans.deleteWorkspacePlan(tx, scope, idSchema.parse(req.params.id))))
 workspaceRouter.post('/current/members', scopedWrite((tx, scope, req) => service.addExistingMember(tx, scope, req.body)))

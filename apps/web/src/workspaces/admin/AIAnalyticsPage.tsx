@@ -58,7 +58,7 @@ export function WorkspaceAIAnalytics() {
   }
 
   return <div className="space-y-5">
-    <PageHeader title="AI Analytics" description="Ask a question about practice in this workspace. Answers come from predefined workspace reports only; transcripts, recordings and answers are never used." />
+    <PageHeader title="AI Analytics" description="Ask about practice and saved assessment scores in this workspace. AI interprets your question into a predefined report; transcripts, recordings and answers are never sent to AI." />
     <Card><CardContent className="pt-6"><form onSubmit={interpret} className="space-y-4">
       <Textarea aria-label="Analytics question" placeholder="For example: Show every learner's Elevate, Interviews, Replay and Prepare usage for the last 30 days" value={question} maxLength={1000} rows={3} onChange={e => setQuestion(e.target.value)} />
       <div className="flex flex-wrap items-end gap-4">

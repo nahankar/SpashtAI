@@ -58,8 +58,21 @@ export async function workspaceExport(tx: WorkspaceTx, scope: Scope, report: Exp
       addExportSheet(workbook, 'By feature', ['Feature', 'Uses', 'Learners'], data.features.map(r => [r.feature, r.practices, r.learners]))
       const keys = Object.keys(data.days[0] ?? {}).filter(k => k !== 'day')
       addExportSheet(workbook, 'Daily', ['Day', ...keys], data.days.map(r => [r.day, ...keys.map(k => r[k] ?? 0)]))
-      addExportSheet(workbook, 'By learner', ['Learner', 'Email', 'Role', 'Elevate', 'Interviews', 'Replay', 'Prepare', 'Total uses', 'Last active day'],
-        data.learners.map(r => [r.name, r.email, r.role, r.elevate, r.interviews, r.replay, r.prepare, r.practices, r.lastActiveDay]))
+      const best = (attempts: number, score: number | null): Cell => score ?? (attempts > 0 ? 'Not scored' : null)
+      addExportSheet(workbook, 'By learner', ['Learner', 'Email', 'Role', 'Elevate attempts', 'Elevate best score (/10)', 'Elevate scored attempts',
+        'Interviews attempts', 'Interviews best score', 'Interviews scored attempts', 'Replay attempts', 'Replay best score (/10)', 'Replay scored attempts',
+        'Prepare journeys', 'Prepare best score', 'Prepare scored attempts', 'Total uses', 'Last active day'],
+        data.learners.map(r => [r.name, r.email, r.role, r.elevate, best(r.elevate, r.scores.elevate.bestScore), r.scores.elevate.scoredAttempts,
+          r.interviews, 'No overall score', 'N/A', r.replay, best(r.replay, r.scores.replay.bestScore), r.scores.replay.scoredAttempts,
+          r.prepare, 'N/A', 'N/A', r.practices, r.lastActiveDay]))
+      const learnerSheet = workbook.getWorksheet('By learner')!
+      learnerSheet.views = [{ state: 'frozen', ySplit: 1, xSplit: 3 }]
+      learnerSheet.getRow(1).alignment = { vertical: 'middle', wrapText: true }
+      learnerSheet.getRow(1).height = 32
+      for (const col of [5, 11]) learnerSheet.getColumn(col).numFmt = '0.0'
+      rows.push(['Best score', 'Highest valid overall communication score (/10) from one completed retained attempt started in the selected period. Only Elevate and Replay have overall scores.'],
+        ['Scored attempts', 'Distinct completed attempts with valid current assessments. Missing or invalid assessments are not scored and never treated as score zero. Attempts and best/scored counts use the same filters and date range.'],
+        ['Unavailable scores', 'Interviews: answer-level technical feedback, no overall numeric grade. Prepare: saved journeys, scoring not applicable.'])
       rows.push(['Matching learners', data.totalLearners], ['Prepare availability', 'New Prepare journeys are not yet available in organization workspaces; existing journeys are counted.'])
       rowCount = data.features.length + data.days.length + data.learners.length
     } else {

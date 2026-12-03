@@ -5,6 +5,7 @@ import { establishWorkspace, requireWorkspaceManager, type WorkspaceTx } from '.
 import { idSchema, WorkspaceError } from './contracts'
 import { addDays, daysBetween, workspaceDay } from './time'
 import { fieldQuerySchema, resolveFieldSelections, fieldMemberQuery, fieldMemberWhere, type FieldSelection } from './fieldFilters'
+import { learnerScoreSummaries } from './scoreSummaries'
 
 type Scope = Awaited<ReturnType<typeof establishWorkspace>>
 
@@ -35,8 +36,8 @@ export interface ResolvedFilters {
 }
 
 /**
- * Owner/Admin reports read under the database manager reader: only aggregate-visible
- * organization rows, never child tables with transcripts, recordings, uploads or answers.
+ * Aggregate usage reads use the manager reader. Best-score summaries separately use
+ * existing read-only practice review permissions in scoreSummaries, returning only scores.
  */
 export async function asWorkspaceManager(tx: WorkspaceTx, scope: Scope) {
   requireWorkspaceManager(scope)
@@ -196,13 +197,15 @@ export async function workspaceFeatureUsage(tx: WorkspaceTx, scope: Scope, input
       GROUP BY m."userId" ORDER BY count(p.product) DESC, m."userId" LIMIT ${exporting ? 10001 : 500}
     ) r), '[]'::jsonb) AS learners,
     (SELECT count(*)::int FROM matching_learners) AS "totalLearners"`
+  if (exporting && counts.totalLearners > 10000) throw new WorkspaceError(422, 'EXPORT_TOO_LARGE', 'Export supports at most 10,000 learners. Narrow the filters and retry.')
   const who = await identities(tx, scope.workspace.id, counts.learners.map(row => row.userId))
+  const scores = await learnerScoreSummaries(tx, f, counts.learners.map(row => row.userId))
   return {
     range: presentRange(f),
     features: counts.features,
     days: daysBetween(f.from, f.to).map((d): Record<string, string | number> => ({ day: d,
       ...Object.fromEntries(features.map(feature => [feature, counts.daily.find(row => row.day === d && row.product === feature)?.practices ?? 0])) })),
-    learners: counts.learners.map(({ userId, lastDay, ...usage }) => ({ ...who(userId), ...usage, lastActiveDay: lastDay })),
+    learners: counts.learners.map(({ userId, lastDay, ...usage }) => ({ ...who(userId), ...usage, lastActiveDay: lastDay, scores: scores.get(userId)! })),
     totalLearners: counts.totalLearners,
     learnersTruncated: counts.totalLearners > counts.learners.length,
   }

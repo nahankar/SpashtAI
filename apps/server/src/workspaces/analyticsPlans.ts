@@ -47,8 +47,11 @@ Reports: overview (members, active learners, practice counts, evaluation and voi
 learner_activity and feature_usage both provide a row for EVERY current learner, including zero usage, with separate Elevate, Interviews, Replay and Prepare counts, total usage and last activity.
 Elevate, Interviews and Replay count existing saved practice sessions. Prepare counts existing saved preparation journeys, once per journey created in the period.
 feature_usage also includes totals by product and day. Deleted records, page views and owner/admin activity are excluded.
+feature_usage and learner_activity also include each learner's best valid overall communication score (/10), number of scored attempts and best attempt date for Elevate and Replay, within the same period as their usage counts.
+Interviews has answer-level technical feedback, not an overall numeric score. Prepare journeys have no score. These are shown as unavailable/not applicable, while their usage counts remain available.
 progress_pulse provides communication SKILL SCORES from Elevate and Replay only. This score restriction does NOT apply to usage counts: Interviews and Prepare usage ARE supported.
 Rules:
+- Requests for attempts with best/highest overall scores or scored-attempt counts use feature_usage, not progress_pulse. A request across all products is supported even though Interviews and Prepare overall scores are unavailable; never invent those scores or reject the whole report.
 - report must be exactly one of: ${WORKSPACE_REPORTS.join(', ')}.
 - product must be null or exactly one of: ${WORKSPACE_PRODUCTS.join(', ')}.
 - skill must be null unless one specific skill is requested, then exactly one of: ${PULSE_SKILLS.join(', ')}. For all skills, use null. Never combine enum values into one string.

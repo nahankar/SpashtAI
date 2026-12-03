@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import ExcelJS from 'exceljs'
 import type { IncomingMessage } from 'node:http'
+import { transcriptRevision } from '../src/lib/replay-evidence'
 
 function binary(res: IncomingMessage, done: (error: Error | null, body?: Buffer) => void) {
   const chunks: Buffer[] = []
@@ -366,7 +367,7 @@ suite('organization admin reports and AI Analytics', () => {
       expect(workbook.getWorksheet('By feature')!.getSheetValues().slice(1)).toEqual([
         [undefined, 'Feature', 'Uses', 'Learners'], ...['elevate', 'interviews', 'replay'].map(feature => [undefined, feature, 1, 1]),
       ])
-      expect(workbook.getWorksheet('By learner')!.getRow(2).getCell(8).value).toBe(3)
+      expect(workbook.getWorksheet('By learner')!.getRow(2).getCell(16).value).toBe(3)
       expect(workbook.getWorksheet('Daily')!.rowCount).toBe(4)
       expect(JSON.stringify(workbook.getWorksheet('Report details')!.getSheetValues())).toContain('Counting rule')
       await admin.session.deleteMany({ where: { id: { in: [deletedElevate.id, deletedInterview.id] } } })
@@ -428,9 +429,9 @@ suite('organization admin reports and AI Analytics', () => {
         expect(exported.status).toBe(200)
         const workbook = new ExcelJS.Workbook(); await workbook.xlsx.load(exported.body)
         expect(workbook.getWorksheet('By learner')!.getSheetValues().slice(1)).toEqual([
-          [undefined, 'Learner', 'Email', 'Role', 'Elevate', 'Interviews', 'Replay', 'Prepare', 'Total uses', 'Last active day'],
+          [undefined, 'Learner', 'Email', 'Role', 'Elevate attempts', 'Elevate best score (/10)', 'Elevate scored attempts', 'Interviews attempts', 'Interviews best score', 'Interviews scored attempts', 'Replay attempts', 'Replay best score (/10)', 'Replay scored attempts', 'Prepare journeys', 'Prepare best score', 'Prepare scored attempts', 'Total uses', 'Last active day'],
           ...expected.map((r: { name: string; email: string; role: string; elevate: number; interviews: number; replay: number; prepare: number; practices: number; lastActiveDay: string | null }) =>
-            [undefined, r.name, r.email, r.role, r.elevate, r.interviews, r.replay, r.prepare, r.practices, ...(r.lastActiveDay ? [r.lastActiveDay] : [])]),
+            [undefined, r.name, r.email, r.role, r.elevate, r.elevate ? 'Not scored' : undefined, 0, r.interviews, 'No overall score', 'N/A', r.replay, r.replay ? 'Not scored' : undefined, 0, r.prepare, 'N/A', 'N/A', r.practices, ...(r.lastActiveDay ? [r.lastActiveDay] : [])]),
         ])
         expect(JSON.stringify(workbook.model)).not.toContain('SECRET')
       }
@@ -453,6 +454,120 @@ suite('organization admin reports and AI Analytics', () => {
       await admin.workspace.delete({ where: { id: ws.id } })
     }
   })
+
+  it('reports and exports best valid scores and distinct scored attempts, while preserving filters, privacy and zero scores', async () => {
+    const ws = await admin.workspace.create({ data: { kind: 'ORGANIZATION', name: 'Best scores', slug: `${tag}-scores`, timeZone: tz } })
+    const scoreValues = (value: number) => ({ scores: { clarity: value, confidence: value, engagement: value, structure: value, conciseness: value, pacing: 10 }, privateCanary: 'SECRET-SCORE-PAYLOAD' })
+    const ids: string[] = []
+    try {
+      for (const [who, role] of [['owner', 'OWNER'], ['learner', 'LEARNER'], ['second', 'LEARNER']] as const) {
+        members[`${ws.id}:${who}`] = (await admin.workspaceMember.create({ data: { workspaceId: ws.id, userId: users[who], role, state: 'ACTIVE', acceptedAt: new Date() } })).id
+      }
+      const elevate = async (value: number | null, day = '2026-11-01T11:00:00Z', overrides: Record<string, unknown> = {}) => {
+        const session = await admin.session.create({ data: { workspaceId: ws.id, workspaceKind: 'ORGANIZATION', userId: users.learner,
+          module: 'elevate', startedAt: at(day), endedAt: at('2026-11-03T06:00:00Z'), ...overrides } })
+        ids.push(session.id)
+        if (value !== null) await admin.sessionMetrics.create({ data: { sessionId: session.id, skillScores: scoreValues(value) } })
+        return session.id
+      }
+      await elevate(8.2)
+      await elevate(8.2, '2026-11-02T12:00:00Z') // same score: latest organization day wins
+      await elevate(6.5)
+      await elevate(null)
+      await elevate(10, undefined, { endedAt: null }) // unfinished: counts as attempt, never scored
+      await elevate(10, undefined, { discardedAt: new Date(), deletionStatus: 'pending' })
+      await elevate(10, '2026-09-01T00:00:00Z')
+      await elevate(10, undefined, { userId: users.owner })
+      await elevate(10, undefined, { workspaceId: beta })
+      const zeroId = await elevate(0, undefined, { userId: users.second })
+      const segments = [{ speaker: 'Learner', text: Array.from({ length: 50 }, (_, i) => `SECRET-WORD-${i}`).join(' ') }]
+      const revision = transcriptRevision(segments)
+      const selection = { speaker: 'Learner', transcriptRevision: revision, recordingSignature: null, revision: 'confirmed-1', provenance: 'user_confirmed' }
+      const evidence = { version: 'replay-delivery-v1', recording: null, transcriptRevision: revision, transcriptSource: 'pasted', words: null, supplementaryTranscript: null, analysisSelectionRevision: 'confirmed-1' }
+      const replayIds: string[] = []
+      for (const value of [7.8, 6.9, 7.2]) {
+        const replay = await admin.replaySession.create({ data: { workspaceId: ws.id, workspaceKind: 'ORGANIZATION', userId: users.learner,
+          meetingType: 'standup', userRole: 'host', status: 'completed', learnerSelection: selection, createdAt: at('2026-11-01T11:00:00Z'),
+          result: { create: { transcriptText: 'SECRET-TRANSCRIPT', structuredTranscript: segments, transcriptionSource: 'pasted', overallScore: 10,
+            skillScores: scoreValues(value), deliveryEvidence: evidence } } } })
+        replayIds.push(replay.id)
+      }
+      const get = (extra = '') => api.get(`/api/workspaces/current/admin/feature-usage?${range}${extra}`).set(token(ws.id, 'owner'))
+      const response = await get()
+      expect(response.status).toBe(200)
+      const row = response.body.learners.find((r: { memberId: string }) => r.memberId === members[`${ws.id}:learner`])
+      expect(row).toMatchObject({ elevate: 5, replay: 3, scores: {
+        elevate: { bestScore: 8.2, scoredAttempts: 3, bestAttemptDay: '2026-11-03' },
+        replay: { bestScore: 7.8, scoredAttempts: 3, bestAttemptDay: '2026-11-02' },
+      } })
+      expect(response.body.learners.find((r: { memberId: string }) => r.memberId === members[`${ws.id}:second`]).scores.elevate).toMatchObject({ bestScore: 0, scoredAttempts: 1 })
+      expect(JSON.stringify(response.body)).not.toContain('SECRET')
+      const selected = await get(`&learner=${members[`${ws.id}:learner`]}&product=replay`)
+      expect(selected.body.learners[0].scores).toMatchObject({ elevate: { bestScore: null, scoredAttempts: 0 }, replay: { bestScore: 7.8, scoredAttempts: 3 } })
+      expect((await get(`&learner=${members[`${alpha}:learner`]}`)).status).toBe(404)
+      const workbookResponse = await api.get(`/api/workspaces/current/admin/feature-usage/export.xlsx?${range}`).set(token(ws.id, 'owner')).buffer(true).parse(binary)
+      expect(workbookResponse.status).toBe(200)
+      const workbook = new ExcelJS.Workbook(); await workbook.xlsx.load(workbookResponse.body)
+      const sheet = workbook.getWorksheet('By learner')!
+      expect(sheet.getRow(2).getCell(4).value).toBe(5)
+      expect(sheet.getRow(2).getCell(5).value).toBe(8.2)
+      expect(sheet.getRow(2).getCell(6).value).toBe(3)
+      expect(sheet.getRow(2).getCell(11).value).toBe(7.8)
+      expect(sheet.getRow(2).getCell(12).value).toBe(3)
+      expect(sheet.getRow(3).getCell(5).value).toBe(0)
+      for (const col of [4, 5, 6, 10, 11, 12]) expect(sheet.getRow(2).getCell(col).type).toBe(ExcelJS.ValueType.Number)
+      expect(JSON.stringify(workbook.model)).not.toContain('SECRET')
+      // Changing the selected speaker invalidates the top score without removing its attempt.
+      await admin.replaySession.update({ where: { id: replayIds[0] }, data: { learnerSelection: { ...selection, revision: 'changed' } } })
+      expect((await get()).body.learners[0].scores.replay).toMatchObject({ bestScore: 7.2, scoredAttempts: 2 })
+      await admin.replaySession.update({ where: { id: replayIds[2] }, data: { status: 'processing' } })
+      expect((await get()).body.learners[0].scores.replay).toMatchObject({ bestScore: 6.9, scoredAttempts: 1 })
+      // Scores must reflect current stored analyses, not a cached maximum or repeated-analysis count.
+      await admin.sessionMetrics.update({ where: { sessionId: ids[0] }, data: { skillScores: scoreValues(5) } })
+      await admin.sessionMetrics.update({ where: { sessionId: ids[1] }, data: { skillScores: scoreValues(4) } })
+      expect((await get()).body.learners[0].scores.elevate).toMatchObject({ bestScore: 6.5, scoredAttempts: 3 })
+      await admin.session.update({ where: { id: ids[2] }, data: { discardedAt: new Date(), deletionStatus: 'pending' } })
+      expect((await get()).body.learners[0].scores.elevate).toMatchObject({ bestScore: 5, scoredAttempts: 2 })
+      await admin.sessionMetrics.update({ where: { sessionId: zeroId }, data: { skillScores: { scores: { clarity: 0 } } } })
+      expect((await get()).body.learners.find((r: { memberId: string }) => r.memberId === members[`${ws.id}:second`]).scores.elevate).toMatchObject({ bestScore: null, scoredAttempts: 0 })
+      expect((await api.get(`/api/workspaces/current/admin/feature-usage?${range}`).set(token(ws.id, 'learner'))).status).toBe(403)
+      await admin.workspaceMember.update({ where: { id: members[`${ws.id}:owner`] }, data: { role: 'LEARNER' } })
+      expect((await get()).status).toBe(403)
+    } finally {
+      await admin.session.deleteMany({ where: { id: { in: ids } } })
+      await admin.workspace.delete({ where: { id: ws.id } })
+    }
+  })
+
+  it('exports scored learners beyond the 500-row preview and reads all score batches', async () => {
+    const ws = await admin.workspace.create({ data: { kind: 'ORGANIZATION', name: 'Scored export', slug: `${tag}-scored-export`, timeZone: tz } })
+    const userIds = Array.from({ length: 501 }, (_, i) => `${tag}-scored-${String(i).padStart(4, '0')}`)
+    try {
+      members[`${ws.id}:owner`] = (await admin.workspaceMember.create({ data: { workspaceId: ws.id, userId: users.owner, role: 'OWNER', state: 'ACTIVE', acceptedAt: new Date() } })).id
+      await admin.user.createMany({ data: userIds.map(id => ({ id, email: `${id}@example.invalid`, firstName: id, emailVerified: true })) })
+      await admin.workspaceMember.createMany({ data: userIds.map(userId => ({ workspaceId: ws.id, userId, role: 'LEARNER', state: 'ACTIVE', acceptedAt: new Date() })) })
+      await admin.session.createMany({ data: userIds.map(userId => ({ id: `${userId}-session`, workspaceId: ws.id, workspaceKind: 'ORGANIZATION', userId, module: 'elevate',
+        startedAt: at('2026-11-01T11:00:00Z'), endedAt: at('2026-11-01T12:00:00Z') })) })
+      await admin.sessionMetrics.createMany({ data: userIds.map((userId, i) => ({ sessionId: `${userId}-session`, skillScores: {
+        scores: Object.fromEntries(['clarity', 'confidence', 'engagement', 'structure', 'conciseness'].map(skill => [skill, i === 500 ? 9.9 : 8.2])),
+      } })) })
+      const page = await api.get(`/api/workspaces/current/admin/feature-usage?${range}`).set(token(ws.id, 'owner'))
+      expect(page.status).toBe(200)
+      expect(page.body).toMatchObject({ totalLearners: 501, learnersTruncated: true })
+      expect(page.body.learners).toHaveLength(500)
+      expect(page.body.learners.every((r: { scores: { elevate: { bestScore: number; scoredAttempts: number } } }) => r.scores.elevate.bestScore === 8.2 && r.scores.elevate.scoredAttempts === 1)).toBe(true)
+      const exported = await api.get(`/api/workspaces/current/admin/feature-usage/export.xlsx?${range}`).set(token(ws.id, 'owner')).buffer(true).parse(binary)
+      expect(exported.status).toBe(200)
+      const workbook = new ExcelJS.Workbook(); await workbook.xlsx.load(exported.body)
+      const sheet = workbook.getWorksheet('By learner')!
+      expect(sheet.rowCount).toBe(502)
+      expect(sheet.getRow(502).getCell(5).value).toBe(9.9)
+      expect(sheet.getRow(502).getCell(6).value).toBe(1)
+    } finally {
+      await admin.workspace.delete({ where: { id: ws.id } })
+      await admin.user.deleteMany({ where: { id: { in: userIds } } })
+    }
+  }, 60000)
 
   it('reports Pulse, usage and overview without raw content', async () => {
     const pulse = await api.get(`/api/workspaces/current/admin/progress-pulse?${range}`).set(token(alpha, 'admin'))

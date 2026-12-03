@@ -228,3 +228,8 @@ learners. Prepare counts existing saved journeys; the other columns count saved
 practice sessions. Excel export includes each feature separately and preserves
 filters. Apply the additive `20261203090000_workspace_prepare_usage` migration
 before the reporting API. See [release contract and validation](LEARNER-FEATURE-USAGE-RELEASE.md).
+
+Best overall communication scores and distinct scored-attempt counts are available
+for completed Elevate and Replay attempts in that same period. Excel keeps attempts,
+best score and scored attempts in separate columns. Interviews and Prepare have
+no synthetic overall score. See [best-score contract and validation](LEARNER-BEST-SCORES-RELEASE.md).
