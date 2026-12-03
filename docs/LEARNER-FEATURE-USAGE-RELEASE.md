@@ -75,4 +75,48 @@ Verify voice agent PID/restart count and protected-file hashes are unchanged.
   5/4/3/3 and a zero-use learner. Excel byte/content checks are automated; the
   browser download event observer timed out and is not counted as a passed check.
 
-Production deployment and post-release evidence are recorded below after release.
+## Production release and verification
+
+Deployed application revision: `ba7a64c55e4d0427010af5114eedd75dfd4ca706`.
+GitHub main was fast-forwarded from `ff9a1a8` with only this enhancement; the
+separate reporting branch is retained. Production deployment completed on
+3 December 2026 at 14:26 IST (08:56:24 UTC).
+
+Private rollback backup on EC2:
+`/home/ubuntu/spashtai-backups/learner-report-ba7a64c5-2026-12-03T08-54-38-461Z`.
+It contains the source archive, previously served web, full custom-format
+PostgreSQL dump, protected files/hashes and before/after process metadata.
+The additive reporting-function migration applied successfully. Server/web builds
+and web typecheck passed on EC2. Only `spashtai-api` reloaded (PID 4006410,
+restart count 216); `spashtai-agent` retained PID 1891190 and restart count 99.
+All five protected configuration/environment file hashes were unchanged.
+Existing hashed web assets were retained and the new index published last.
+Served index SHA-256: `a02d178bd36a4238bdcfd2f52a73e361dcf64784d1694d7d7f7569e5f7228dea`.
+
+Checks through the public production API, using an in-memory short-lived token
+bound to an existing active KLSVDIT Owner and its enabled sign-in method:
+
+- All 367 current learners returned; 321 have zero usage in the default 30-day
+  window at the time of verification. Four numeric counts and row totals agree.
+- Actual Excel bytes parse successfully: 367 learner rows, all four feature
+  columns, numeric counts/totals and `private, no-store` caching.
+- Dashboard uses the four-feature learner report; Prepare-only filtering zeros
+  the other product columns.
+- Active learner access to the admin report returns HTTP 403.
+- The original KLSVDIT wording returns `ready`, `feature_usage`, all products,
+  and all learners through the public AI interpretation endpoint.
+- Public API health returns `ok`.
+- The live authenticated browser displays the new table and Excel button.
+
+Initial smoke authentication used Google while KLSVDIT required its enabled
+alternative method, and correctly returned 401. The verification token was
+adjusted to the workspace's current policy; no authentication configuration or
+credential was changed. Export smoke wrote only its normal content-free audit;
+no report was saved/renamed, no account/membership was changed, and no production
+learner workbook or token was copied to local evidence.
+
+Local evidence: `/private/tmp/spasht-learner-report-deploy.log`,
+`/private/tmp/spasht-learner-report-production-smoke.log` and
+`/private/tmp/spasht-learner-feature-report-live.jpg`. The screenshot is private
+and is not committed. The subsequent documentation commit changes no application
+behavior and requires no service reload.
