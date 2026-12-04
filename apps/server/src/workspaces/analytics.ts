@@ -5,7 +5,7 @@ import { establishWorkspace, requireWorkspaceManager, type WorkspaceTx } from '.
 import { idSchema, WorkspaceError } from './contracts'
 import { addDays, daysBetween, workspaceDay } from './time'
 import { fieldQuerySchema, resolveFieldSelections, fieldMemberQuery, fieldMemberWhere, type FieldSelection } from './fieldFilters'
-import { learnerScoreSummaries } from './scoreSummaries'
+import { elevateReportScore, replayReportScore, learnerScoreSummaries } from './scoreSummaries'
 
 type Scope = Awaited<ReturnType<typeof establishWorkspace>>
 
@@ -74,7 +74,7 @@ const learnerClause = (f: ResolvedFilters) => Prisma.sql`
   ${f.fields.length ? Prisma.sql`AND "userId" IN (${fieldMemberQuery(f.workspaceId, f.fields)})` : Prisma.empty}`
 
 /** One row per practice activity (Elevate, Interviews, Replay), with only who, when and which product. */
-function activities(workspaceId: string, f: ResolvedFilters) {
+function activities(workspaceId: string, f: ResolvedFilters, learnersOnly = false) {
   const parts: Prisma.Sql[] = []
   if (!f.product || f.product === 'elevate' || f.product === 'interviews') {
     const purposes = f.product === 'elevate' ? ['COMMUNICATION'] : f.product === 'interviews' ? ['INTERVIEW'] : ['COMMUNICATION', 'INTERVIEW']
@@ -93,7 +93,10 @@ function activities(workspaceId: string, f: ResolvedFilters) {
       FROM public.workspace_prepare_usage(${workspaceId}, ${f.from}::date, ${f.to}::date, ${f.timeZone})
       WHERE true ${learnerClause(f)}`)
   }
-  return Prisma.join(parts, ' UNION ALL ')
+  const union = Prisma.join(parts, ' UNION ALL ')
+  return learnersOnly ? Prisma.sql`WITH current_learners AS MATERIALIZED (
+      SELECT "userId" FROM "WorkspaceMember" WHERE "workspaceId"=${workspaceId} AND role='LEARNER'
+    ) SELECT usage.* FROM (${union}) usage JOIN current_learners USING ("userId")` : union
 }
 
 type Identity = { memberId: string | null; name: string; email: string | null; role: string | null }
@@ -120,8 +123,8 @@ export async function workspaceOverview(tx: WorkspaceTx, scope: Scope, input: un
   const memberWhere = await fieldMemberWhere(tx, scope, f.fields)
   const [states, products, learners, budget, voice] = await Promise.all([
     tx.workspaceMember.groupBy({ by: ['state'], where: { workspaceId, ...memberWhere, ...(f.learner ? { userId: f.learner.userId } : {}) }, _count: { _all: true } }),
-    tx.$queryRaw<Array<{ product: string; count: bigint }>>`SELECT product, count(*) AS count FROM (${activities(workspaceId, f)}) a GROUP BY product`,
-    tx.$queryRaw<Array<{ count: bigint }>>`SELECT count(DISTINCT "userId") AS count FROM (${activities(workspaceId, f)}) a`,
+    tx.$queryRaw<Array<{ product: string; count: bigint }>>`SELECT product, count(*) AS count FROM (${activities(workspaceId, f, true)}) a GROUP BY product`,
+    tx.$queryRaw<Array<{ count: bigint }>>`SELECT count(DISTINCT "userId") AS count FROM (${activities(workspaceId, f, true)}) a`,
     tx.interviewEvaluatorBudget.findUnique({ where: { scope_day: { scope: `workspace-${workspaceId}`, day: workspaceDay(f.timeZone) } } }),
     tx.$queryRaw<Array<{ open: bigint | null }>>`SELECT public.workspace_open_voice_segments(${workspaceId}) AS open`,
   ])
@@ -141,9 +144,9 @@ export async function workspaceDailyActivity(tx: WorkspaceTx, scope: Scope, inpu
   const f = await resolveFilters(tx, scope, input)
   const rows = await tx.$queryRaw<Array<{ day: string; product: string; count: bigint; learners: bigint; seconds: bigint | null }>>`
     SELECT day, product, count(*) AS count, count(DISTINCT "userId") AS learners, sum(seconds) AS seconds
-    FROM (${activities(scope.workspace.id, f)}) a GROUP BY day, product`
+    FROM (${activities(scope.workspace.id, f, true)}) a GROUP BY day, product`
   const active = await tx.$queryRaw<Array<{ day: string; learners: bigint }>>`
-    SELECT day, count(DISTINCT "userId") AS learners FROM (${activities(scope.workspace.id, f)}) a GROUP BY day`
+    SELECT day, count(DISTINCT "userId") AS learners FROM (${activities(scope.workspace.id, f, true)}) a GROUP BY day`
   // Every day in the period is present, so an empty day reads as zero rather than missing.
   const days = daysBetween(f.from, f.to).map(d => ({
     day: d,
@@ -217,17 +220,28 @@ export async function workspaceProgressPulse(tx: WorkspaceTx, scope: Scope, inpu
   if (f.product === 'interviews' || f.product === 'prepare') throw new WorkspaceError(400, 'PULSE_SOURCE_UNSUPPORTED', 'Progress Pulse covers Elevate and Replay communication practice')
   // Communication Pulse only: technical interview grading is reported separately and never mixed in.
   const sources = f.product ? [f.product] : ['elevate', 'replay']
-  const base = Prisma.sql`FROM "ProgressPulse" WHERE "workspaceId" = ${scope.workspace.id} AND source IN (${Prisma.join(sources)})
+  const base = Prisma.sql`FROM (WITH members AS MATERIALIZED (
+      SELECT "userId" FROM "WorkspaceMember" WHERE "workspaceId"=${scope.workspace.id} AND role='LEARNER'
+    ) SELECT p.* FROM "ProgressPulse" p JOIN members m ON m."userId"=p."userId" WHERE p."workspaceId"=${scope.workspace.id}) pulse WHERE "workspaceId" = ${scope.workspace.id} AND source IN (${Prisma.join(sources)})
     ${f.skill ? Prisma.sql`AND skill = ${f.skill}` : Prisma.empty} AND ${inRange('recordedAt', f)} ${learnerClause(f)}`
   const [skills, daily, byLearner] = await Promise.all([
     tx.$queryRaw<Array<{ skill: string; average: number; samples: bigint; learners: bigint }>>`
       SELECT skill, avg(score)::float8 AS average, count(*) AS samples, count(DISTINCT "userId") AS learners ${base} GROUP BY skill ORDER BY skill`,
     tx.$queryRaw<Array<{ day: string; average: number; samples: bigint }>>`
       SELECT ${dayOf('recordedAt', f)} AS day, avg(score)::float8 AS average, count(*) AS samples ${base} GROUP BY 1`,
-    tx.$queryRaw<Array<{ userId: string; average: number; samples: bigint; lastDay: string }>>`
-      SELECT "userId", avg(score)::float8 AS average, count(*) AS samples, max(${dayOf('recordedAt', f)}) AS "lastDay" ${base} GROUP BY "userId" ORDER BY avg(score) DESC, "userId" LIMIT ${exporting ? 10001 : 500}`,
+    tx.$queryRaw<Array<{ userId: string; average: number; samples: bigint; sessions: bigint; lastDay: string }>>`
+      SELECT "userId", avg(score)::float8 AS average, count(*) AS samples, count(DISTINCT (source,"sessionId")) FILTER (WHERE "sessionId" IS NOT NULL) AS sessions, max(${dayOf('recordedAt', f)}) AS "lastDay" ${base} GROUP BY "userId" ORDER BY avg(score) DESC, "userId" LIMIT ${exporting ? 10001 : 500}`,
   ])
   const who = await identities(tx, scope.workspace.id, byLearner.map(row => row.userId))
+  const learnerSkills = await tx.$queryRaw<Array<{userId: string; skill: string; average: number}>>`
+    SELECT "userId", skill, avg(score)::float8 AS average ${base} GROUP BY "userId", skill ORDER BY average DESC, skill`
+  const skillMap = new Map<string, typeof learnerSkills>()
+  for (const row of learnerSkills) { const rows = skillMap.get(row.userId) ?? []; rows.push(row); skillMap.set(row.userId, rows) }
+  const extremes = (userId: string) => {
+    const rows = skillMap.get(userId) ?? []
+    const summary = (r: typeof rows[number] | undefined) => r ? { skill: r.skill, average: round(r.average) } : null
+    return { strongestSkill: summary(rows[0]), focusSkill: summary(rows.at(-1)) }
+  }
   const round = (value: number) => Math.round(value * 10) / 10
   return {
     range: presentRange(f),
@@ -236,7 +250,7 @@ export async function workspaceProgressPulse(tx: WorkspaceTx, scope: Scope, inpu
       const row = daily.find(r => r.day === d)
       return { day: d, average: row ? round(row.average) : null, samples: Number(row?.samples ?? 0) }
     }),
-    learners: byLearner.map(row => ({ ...who(row.userId), average: round(row.average), samples: Number(row.samples), lastActiveDay: row.lastDay })),
+    learners: byLearner.map(row => ({ ...who(row.userId), average: round(row.average), samples: Number(row.samples), scoredSessions: Number(row.sessions), ...extremes(row.userId), lastActiveDay: row.lastDay })),
   }
 }
 
@@ -268,4 +282,53 @@ export async function workspaceFeedback(tx: WorkspaceTx, scope: Scope, input: un
   const items = rows.slice(0, 50).map(({ userId: owner, ...row }) => ({ ...row, learner: who(owner) }))
   return { items, nextCursor: rows.length > 50 ? items.at(-1)!.id : null,
     counts: Object.fromEntries(byStatus.map(row => [row.status, row._count._all])) }
+}
+
+/** Metadata-only drill-down; product result routes independently enforce read-only review access. */
+export async function workspacePracticeAttempts(tx: WorkspaceTx, scope: Scope, input: unknown) {
+  await asWorkspaceManager(tx, scope)
+  const { after, best, ...filters } = z.object({ after: idSchema.optional(), best: z.enum(['true', 'false']).optional() }).passthrough().parse(input)
+  const f = await resolveFilters(tx, scope, filters)
+  if (!f.learner || !f.product) throw new WorkspaceError(400, 'ATTEMPT_FILTER_REQUIRED', 'Choose a learner and product')
+  const memberWhere = await fieldMemberWhere(tx, scope, f.fields)
+  const member = await tx.workspaceMember.findFirst({ where: { ...memberWhere, id: f.learner.memberId, workspaceId: scope.workspace.id, role: 'LEARNER' } })
+  if (!member) throw new WorkspaceError(404, 'LEARNER_NOT_FOUND', 'Learner not found in this workspace')
+  if (best === 'true' && !['elevate', 'replay'].includes(f.product)) throw new WorkspaceError(400, 'BEST_SCORE_UNSUPPORTED', 'This product has no overall score')
+  let bestAttemptId: string | null = null
+  if (best === 'true') {
+    const ids = new Map<string, Partial<Record<'elevate' | 'replay', string>>>()
+    await learnerScoreSummaries(tx, f, [member.userId], ids)
+    bestAttemptId = ids.get(member.userId)?.[f.product as 'elevate' | 'replay'] ?? null
+    if (!bestAttemptId) return { range: presentRange(f), items: [], nextCursor: null, bestAttemptId: null }
+  }
+  const cursor = Prisma.sql`${after ? Prisma.sql`AND id < ${after}` : Prisma.empty} ${bestAttemptId ? Prisma.sql`AND id = ${bestAttemptId}` : Prisma.empty}`
+  const owner = Prisma.sql`"workspaceId"=${scope.workspace.id} AND "userId"=${member.userId} ${learnerClause(f)}`
+  await tx.$queryRaw`SELECT set_config('app.workspace_reader', 'practice_review', true)`
+  type Attempt = { id: string; name: string | null; day: string; status: string; score: number | null }
+  let items: Attempt[]
+  try {
+    if (f.product === 'elevate' || f.product === 'interviews') {
+      const rows = await tx.$queryRaw<Array<Attempt & { endedAt: Date | null; skillScores: unknown; processingStatus: unknown }>>`
+        SELECT s.id, s."sessionName" AS name, ${dayOf('startedAt', f)} AS day, s."endedAt",
+          CASE WHEN s."endedAt" IS NULL THEN 'Open' ELSE 'Completed' END AS status, m."skillScores", m."processingStatus"
+        FROM (SELECT * FROM "Session" WHERE ${owner} AND "discardedAt" IS NULL
+          AND purpose::text=${f.product === 'elevate' ? 'COMMUNICATION' : 'INTERVIEW'} AND ${inRange('startedAt', f)} ${cursor}) s
+        LEFT JOIN "SessionMetrics" m ON m."sessionId"=s.id ORDER BY s.id DESC LIMIT 51`
+      items = rows.map(r => ({ id: r.id, name: r.name, day: r.day, status: r.status,
+        score: f.product === 'elevate' && r.endedAt ? elevateReportScore(r.skillScores, r.processingStatus) : null }))
+    } else if (f.product === 'replay') {
+      const rows = await tx.$queryRaw<Array<Attempt & { learnerSelection: unknown }>>`
+        SELECT s.id, s."sessionName" AS name, s."reportDay" AS day, s.status,
+          s."learnerSelection", r."structuredTranscript", r."deliveryEvidence", r."skillScores", r."transcriptionSource"
+        FROM (SELECT *, ${dayOf('createdAt', f)} AS "reportDay" FROM "ReplaySession" WHERE ${owner} AND purpose='COMMUNICATION' AND ${inRange('createdAt', f)} ${cursor}) s
+        LEFT JOIN "ReplayResult" r ON r."replaySessionId"=s.id ORDER BY s.id DESC LIMIT 51`
+      items = rows.map(r => ({ id: r.id, name: r.name, day: r.day, status: r.status,
+        score: r.status === 'completed' ? replayReportScore(r, r.learnerSelection) : null }))
+    } else {
+      const rows = await tx.$queryRaw<Attempt[]>`SELECT id, title AS name, ${dayOf('createdAt', f)} AS day, status::text AS status, NULL::float8 AS score
+        FROM "Preparation" WHERE ${owner} AND ${inRange('createdAt', f)} ${cursor} ORDER BY id DESC LIMIT 51`
+      items = rows
+    }
+  } finally { await tx.$queryRaw`SELECT set_config('app.workspace_reader', 'manager', true)` }
+  return { range: presentRange(f), items: items.slice(0, 50), nextCursor: items.length > 50 ? items[49].id : null, bestAttemptId }
 }

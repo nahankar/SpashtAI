@@ -418,6 +418,14 @@ suite('organization admin reports and AI Analytics', () => {
       ] })
       expect(response.body.days[1]).toMatchObject({ day: '2026-11-02', prepare: 1 })
       expect(JSON.stringify(response.body)).not.toContain('SECRET')
+
+      for (const product of ['elevate', 'interviews', 'replay', 'prepare']) {
+        const list = await api.get(`/api/workspaces/current/admin/practice-attempts?${range}&learner=${membership.learner}&product=${product}`).set(token(ws.id, 'owner'))
+        expect(list.status).toBe(200)
+        expect(list.body.items).toHaveLength(1)
+        expect(Object.keys(list.body.items[0]).sort()).toEqual(['day','id','name','score','status'])
+        expect(list.body.items[0].score).toBeNull()
+      }
       const dashboard = await api.get(`/api/workspaces/current/admin/activity/learners?${range}`).set(token(ws.id, 'admin'))
       expect(dashboard.body).toEqual(response.body)
       expect((await get('&field=department:ECE')).body.learners).toEqual([expect.objectContaining({ memberId: membership.second, practices: 0 })])
@@ -492,6 +500,12 @@ suite('organization admin reports and AI Analytics', () => {
             skillScores: scoreValues(value), deliveryEvidence: evidence } } } })
         replayIds.push(replay.id)
       }
+      await admin.progressPulse.createMany({ data: ids.slice(0, 2).flatMap(sessionId => [
+        { workspaceId: ws.id, workspaceKind: 'ORGANIZATION' as const, userId: users.learner, sessionId, source: 'elevate', skill: 'clarity', score: 8, recordedAt: at('2026-11-01T11:00:00Z') },
+        { workspaceId: ws.id, workspaceKind: 'ORGANIZATION' as const, userId: users.learner, sessionId, source: 'elevate', skill: 'confidence', score: 6, recordedAt: at('2026-11-01T11:00:00Z') },
+      ]) })
+      const pulse = await api.get(`/api/workspaces/current/admin/progress-pulse?${range}`).set(token(ws.id, 'owner'))
+      expect(pulse.body.learners[0]).toMatchObject({ samples: 4, scoredSessions: 2, average: 7, strongestSkill: { skill: 'clarity', average: 8 }, focusSkill: { skill: 'confidence', average: 6 } })
       const get = (extra = '') => api.get(`/api/workspaces/current/admin/feature-usage?${range}${extra}`).set(token(ws.id, 'owner'))
       const response = await get()
       expect(response.status).toBe(200)
@@ -502,6 +516,24 @@ suite('organization admin reports and AI Analytics', () => {
       } })
       expect(response.body.learners.find((r: { memberId: string }) => r.memberId === members[`${ws.id}:second`]).scores.elevate).toMatchObject({ bestScore: 0, scoredAttempts: 1 })
       expect(JSON.stringify(response.body)).not.toContain('SECRET')
+      const drill = (product: string, extra = '', who = 'owner') => api.get(`/api/workspaces/current/admin/practice-attempts?${range}&learner=${members[`${ws.id}:learner`]}&product=${product}${extra}`).set(token(ws.id, who))
+      const attempts = await drill('elevate')
+      expect(attempts.status).toBe(200)
+      expect(attempts.body.items).toHaveLength(5)
+      expect(attempts.body.items.map((r: {id: string}) => r.id).sort()).toEqual(ids.slice(0, 5).sort())
+      expect(JSON.stringify(attempts.body)).not.toContain('SECRET')
+      expect(attempts.body.items.every((r: object) => Object.keys(r).sort().join(',') === 'day,id,name,score,status')).toBe(true)
+      const best = await drill('elevate', '&best=true')
+      expect(best.status).toBe(200)
+      expect(best.body.bestAttemptId).toBe(ids[1])
+      expect(best.body.items).toEqual([expect.objectContaining({ id: ids[1], score: 8.2, day: '2026-11-03' })])
+      const replayBest = await drill('replay', '&best=true')
+      expect(replayBest.status).toBe(200)
+      expect(replayBest.body.items).toEqual([expect.objectContaining({ id: replayIds[0], score: 7.8 })])
+      expect((await drill('interviews', '&best=true')).status).toBe(400)
+      expect((await drill('elevate', '', 'learner')).status).toBe(403)
+      expect((await api.get(`/api/workspaces/current/admin/practice-attempts?${range}&learner=${members[`${alpha}:learner`]}&product=elevate`).set(token(ws.id, 'owner'))).status).toBe(404)
+
       const selected = await get(`&learner=${members[`${ws.id}:learner`]}&product=replay`)
       expect(selected.body.learners[0].scores).toMatchObject({ elevate: { bestScore: null, scoredAttempts: 0 }, replay: { bestScore: 7.8, scoredAttempts: 3 } })
       expect((await get(`&learner=${members[`${alpha}:learner`]}`)).status).toBe(404)
@@ -520,6 +552,7 @@ suite('organization admin reports and AI Analytics', () => {
       // Changing the selected speaker invalidates the top score without removing its attempt.
       await admin.replaySession.update({ where: { id: replayIds[0] }, data: { learnerSelection: { ...selection, revision: 'changed' } } })
       expect((await get()).body.learners[0].scores.replay).toMatchObject({ bestScore: 7.2, scoredAttempts: 2 })
+      expect((await drill('replay', '&best=true')).body.items[0]).toMatchObject({ id: replayIds[2], score: 7.2 })
       await admin.replaySession.update({ where: { id: replayIds[2] }, data: { status: 'processing' } })
       expect((await get()).body.learners[0].scores.replay).toMatchObject({ bestScore: 6.9, scoredAttempts: 1 })
       // Scores must reflect current stored analyses, not a cached maximum or repeated-analysis count.
@@ -569,9 +602,27 @@ suite('organization admin reports and AI Analytics', () => {
     }
   }, 60000)
 
+  it('paginates metadata drill-down without leaking other learners or ignoring field filters', async () => {
+    const ids = Array.from({length: 52}, (_, i) => `${tag}-drill-${String(i).padStart(3, '0')}`)
+    await admin.session.createMany({ data: ids.map(id => ({ id, workspaceId: alpha, workspaceKind: 'ORGANIZATION' as const, userId: users.learner, module: 'elevate', startedAt: at('2026-11-01T11:00:00Z') })) })
+    try {
+      const path = `/api/workspaces/current/admin/practice-attempts?${range}&learner=${members[`${alpha}:learner`]}&product=elevate`
+      const page = await api.get(path).set(token(alpha, 'owner'))
+      expect(page.status).toBe(200)
+      expect(page.body.items).toHaveLength(50)
+      const next = await api.get(`${path}&after=${page.body.nextCursor}`).set(token(alpha, 'owner'))
+      expect(next.status).toBe(200)
+      expect(next.body.items.length).toBeGreaterThan(0)
+      expect(next.body.items.every((r: {id: string}) => !page.body.items.some((p: {id: string}) => p.id === r.id))).toBe(true)
+      expect(next.body.nextCursor).toBeNull()
+      expect((await api.get(`${path}&field=department:ECE`).set(token(alpha, 'owner'))).status).toBe(404)
+    } finally { await admin.session.deleteMany({ where: { id: {in: ids} } }) }
+  })
+
   it('reports Pulse, usage and overview without raw content', async () => {
     const pulse = await api.get(`/api/workspaces/current/admin/progress-pulse?${range}`).set(token(alpha, 'admin'))
     expect(pulse.body.skills).toEqual([{ skill: 'clarity', average: 7, samples: 2, learners: 1 }, { skill: 'pacing', average: 4, samples: 1, learners: 1 }])
+    expect(pulse.body.learners[0]).toMatchObject({ samples: 2, scoredSessions: 0, strongestSkill: { skill: 'clarity', average: 7 }, focusSkill: { skill: 'clarity', average: 7 } })
     expect(pulse.body.days.map((d: { average: number | null }) => d.average)).toEqual([null, 6, 6])
     expect((await api.get(`/api/workspaces/current/admin/progress-pulse?${range}&product=interviews`).set(token(alpha, 'admin'))).status).toBe(400)
     const usage = await api.get(`/api/workspaces/current/admin/feature-usage?${range}`).set(token(alpha, 'admin'))

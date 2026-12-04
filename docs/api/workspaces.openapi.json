@@ -2297,7 +2297,7 @@
     "/api/workspaces/current/admin/progress-pulse": {
       "get": {
         "summary": "Progress Pulse skill averages and trend (Elevate and Replay)",
-        "description": "Aggregate rows of this organization only, with allowlisted columns; no transcripts, answers or recordings. Days are bucketed in the organization time zone and zero-filled.",
+        "description": "Aggregate rows of this organization only, with allowlisted columns; no transcripts, answers or recordings. Days are bucketed in the organization time zone and zero-filled. Skill score samples are individual measurements, not attempts. Learner rows additionally expose scoredSessions (distinct non-null source/session IDs), strongestSkill and focusSkill (skill and average, or null), calculated within the selected filters. All averages use a 0\u201310 scale. Only current learner memberships are included.",
         "security": [
           {
             "workspace": []
@@ -3339,6 +3339,171 @@
           },
           "404": {
             "description": "Record absent or unavailable in the current scope."
+          }
+        }
+      }
+    },
+    "/api/workspaces/current/admin/practice-attempts": {
+      "get": {
+        "summary": "Review one learner\u2019s matching saved attempts or best scored attempt",
+        "description": "Active workspace Owner/Admin only. Returns metadata, never transcript, answers, recordings or analysis JSON. Same retained-record date/product/learner/custom-field filters as Feature usage. Best uses canonical valid Elevate/Replay scoring; ties use latest organization day then ID. Existing product views recheck permissions. Page size 50.",
+        "security": [
+          {
+            "workspace": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 90,
+              "default": 30
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Day"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Day"
+            }
+          },
+          {
+            "name": "learner",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Workspace member ID; never a user ID from another scope."
+          },
+          {
+            "name": "product",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "elevate",
+                "interviews",
+                "replay",
+                "prepare"
+              ]
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "best",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Metadata page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "range",
+                    "items",
+                    "nextCursor",
+                    "bestAttemptId"
+                  ],
+                  "properties": {
+                    "range": {
+                      "type": "object"
+                    },
+                    "nextCursor": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "bestAttemptId": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "items": {
+                      "type": "array",
+                      "maxItems": 50,
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "id",
+                          "name",
+                          "day",
+                          "status",
+                          "score"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "day": {
+                            "$ref": "#/components/schemas/Day"
+                          },
+                          "status": {
+                            "type": "string"
+                          },
+                          "score": {
+                            "type": [
+                              "number",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "maximum": 10
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing/invalid filters or unsupported best-score product"
+          },
+          "403": {
+            "description": "Active manager required"
+          },
+          "404": {
+            "description": "No matching learner in this workspace"
           }
         }
       }

@@ -100,7 +100,7 @@ for (const [path, report] of [
   workspaceRouter.get(path, workspaceAnalyticsLimiter, async (req, res, next) => {
     try {
       const result = await withWorkspaceAccess(workspaceClaims(req), (tx, scope) => workspaceExport(tx, scope, report, req.query), { lockWorkspace: true,
-        ...(report === 'feature-usage' ? { timeoutMs: 30000, consistentSnapshot: true } : {}) })
+        ...(['feature-usage', 'progress-pulse'].includes(report) ? { timeoutMs: 30000, consistentSnapshot: true } : {}) })
       res.setHeader('Cache-Control', 'private, no-store')
       res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
       res.setHeader('Content-Disposition', `attachment; filename="${result.filename}"`)
@@ -113,7 +113,8 @@ workspaceRouter.get('/current/admin/activity/daily', scoped((tx, scope, req) => 
 const scoreReportOptions = { timeoutMs: 30000, consistentSnapshot: true }
 workspaceRouter.get('/current/admin/activity/learners', scoped((tx, scope, req) => analytics.workspaceLearnerActivity(tx, scope, req.query), scoreReportOptions))
 workspaceRouter.get('/current/admin/feature-usage', scoped((tx, scope, req) => analytics.workspaceFeatureUsage(tx, scope, req.query), scoreReportOptions))
-workspaceRouter.get('/current/admin/progress-pulse', scoped((tx, scope, req) => analytics.workspaceProgressPulse(tx, scope, req.query)))
+workspaceRouter.get('/current/admin/practice-attempts', scoped((tx, scope, req) => analytics.workspacePracticeAttempts(tx, scope, req.query), scoreReportOptions))
+workspaceRouter.get('/current/admin/progress-pulse', scoped((tx, scope, req) => analytics.workspaceProgressPulse(tx, scope, req.query), scoreReportOptions))
 workspaceRouter.get('/current/admin/feedback', scoped((tx, scope, req) => analytics.workspaceFeedback(tx, scope, req.query)))
 workspaceRouter.post('/current/admin/analytics/interpret', workspaceAnalyticsLimiter, route(async req => {
   const claims = workspaceClaims(req)

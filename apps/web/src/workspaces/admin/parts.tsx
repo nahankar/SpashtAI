@@ -1,6 +1,8 @@
-import { useState, type ReactNode } from 'react'
-import { AlertCircle, Loader2 } from 'lucide-react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { AlertCircle, Check, ChevronsUpDown, Loader2 } from 'lucide-react'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Button } from '@/components/ui/button'
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
@@ -40,23 +42,37 @@ export interface MemberOption { id: string; name: string; email: string; role: s
 
 /** Member picker backed by server search, so large workspaces never load every member into the browser. */
 export function MemberSelect({ value, onChange, label = 'Learner', allLabel = 'All learners' }: { value?: string; onChange: (id?: string) => void; label?: string; allLabel?: string }) {
-  const [q, setQ] = useState('')
-  const query = new URLSearchParams(q.trim() ? { q: q.trim() } : {}).toString()
-  const { data } = useWorkspaceData<{ items: MemberOption[] }>(`/api/workspaces/current/members${query ? `?${query}` : ''}`)
+  const [q, setQ] = useState(''), [open, setOpen] = useState(false)
+  const [selected, setSelected] = useState<MemberOption | null>(null)
+  const search = useRef<HTMLInputElement>(null)
+  useEffect(() => {
+    if (!open) return
+    const frame = requestAnimationFrame(() => search.current?.focus())
+    return () => cancelAnimationFrame(frame)
+  }, [open])
+  const query = new URLSearchParams({ role: 'LEARNER', ...(q.trim() ? { q: q.trim() } : {}) }).toString()
+  const { data, loading, error } = useWorkspaceData<{ items: MemberOption[]; total: number }>(open ? `/api/workspaces/current/members?${query}` : null)
   const items = data?.items ?? []
+  const current = items.find(m => m.id === value) ?? (selected?.id === value ? selected : null)
+  function choose(member: MemberOption | null) { setSelected(member); onChange(member?.id); setOpen(false); setQ('') }
   return <div className="space-y-1.5 min-w-[14rem]">
     <Label>{label}</Label>
-    <div className="flex gap-2">
-      <Input aria-label={`Search ${label.toLowerCase()}`} placeholder="Search name or email" value={q} onChange={e => setQ(e.target.value)} className="w-40" />
-      <Select value={value ?? ALL} onValueChange={v => onChange(v === ALL ? undefined : v)}>
-        <SelectTrigger aria-label={label} className="w-56"><SelectValue placeholder={allLabel} /></SelectTrigger>
-        <SelectContent>
-          <SelectItem value={ALL}>{allLabel}</SelectItem>
-          {items.map(m => <SelectItem key={m.id} value={m.id}>{m.name || m.email}</SelectItem>)}
-          {value && !items.some(m => m.id === value) && <SelectItem value={value}>Selected learner</SelectItem>}
-        </SelectContent>
-      </Select>
-    </div>
+    <DropdownMenu open={open} onOpenChange={setOpen}>
+      <DropdownMenuTrigger asChild><Button variant="outline" aria-label={label} className="w-64 justify-between font-normal">
+        <span className="truncate">{value ? current?.name || current?.email || 'Selected learner' : allLabel}</span><ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
+      </Button></DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="w-80 max-w-[90vw]">
+        <div className="sticky top-0 z-10 bg-popover p-1"><Input ref={search} aria-label={`Search ${label.toLowerCase()}`} placeholder="Search name or email" value={q}
+          onChange={e => setQ(e.target.value)} onKeyDown={e => { if (e.key !== 'Escape' && e.key !== 'Tab' && e.key !== 'ArrowDown' && e.key !== 'ArrowUp') e.stopPropagation() }} /></div>
+        <DropdownMenuItem onSelect={() => choose(null)}>{!value && <Check className="h-4 w-4" />}{allLabel}</DropdownMenuItem>
+        {loading ? <p role="status" className="p-2 text-sm text-muted-foreground">Searching…</p> : error ? <p role="alert" className="p-2 text-sm text-destructive">{error}</p>
+          : items.map(m => <DropdownMenuItem key={m.id} onSelect={() => choose(m)} className="items-start">
+            <div className="min-w-0 flex-1"><p className="truncate">{m.name || m.email}</p>{m.name !== m.email && <p className="truncate text-xs text-muted-foreground">{m.email}</p>}</div>{value === m.id && <Check className="h-4 w-4" />}
+          </DropdownMenuItem>)}
+        {!loading && !error && !items.length && <p className="p-2 text-sm text-muted-foreground">No learners found.</p>}
+        {!loading && data && data.total > items.length && <p className="p-2 text-xs text-muted-foreground">Type a name or email to find more learners.</p>}
+      </DropdownMenuContent>
+    </DropdownMenu>
   </div>
 }
 

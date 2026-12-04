@@ -7,7 +7,9 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { PULSE_SKILL_BLOCKS } from '@/lib/pulse-skills'
 import { featureLabel, PRODUCTS } from '../shell/model'
-import { EmptyState, StatCard } from './parts'
+import { getActiveWorkspace } from '../activeWorkspace'
+import { useWorkspaceData } from '../shell/context'
+import { EmptyState, ErrorAlert, Loading, StatCard } from './parts'
 
 export interface Range { from: string; to: string; timeZone: string; learner: string | null; product: string | null; skill: string | null }
 export interface Person { memberId: string | null; name: string; email: string | null; role: string | null }
@@ -37,7 +39,7 @@ export interface PulseReport {
   range: Range
   skills: Array<{ skill: string; average: number; samples: number; learners: number }>
   days: Array<{ day: string; average: number | null; samples: number }>
-  learners: Array<Person & { average: number; samples: number; lastActiveDay: string }>
+  learners: Array<Person & { average: number; samples: number; scoredSessions: number; strongestSkill: { skill: string; average: number } | null; focusSkill: { skill: string; average: number } | null; lastActiveDay: string }>
 }
 
 const COLORS = ['hsl(var(--chart-1))', 'hsl(var(--chart-2))', 'hsl(var(--chart-3))', 'hsl(var(--chart-4))', 'hsl(var(--chart-5))', 'hsl(var(--primary))']
@@ -52,9 +54,9 @@ export function OverviewView({ data }: { data: Overview }) {
   return <div className="space-y-4">
     <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
       <StatCard label="Active members" value={`${data.members.active} / ${data.members.seats}`} hint={`${data.members.invited} invited · ${data.members.suspended} suspended`} />
-      <StatCard label="Active learners" value={data.activeLearners} hint="Practised at least once in this period" />
-      <StatCard label="Evaluations today" value={`${data.evaluations.used} / ${data.evaluations.limit}`} hint={`Organization day ${data.evaluations.day}`} />
-      <StatCard label="Voice sessions now" value={`${data.voice.inUse} / ${data.voice.limit}`} hint="Concurrent voice capacity" />
+      <StatCard label="Active learners" value={data.activeLearners} hint="Distinct learners with a saved practice or journey in this period" />
+      <StatCard label="Interview AI evaluations today" value={`${data.evaluations.used} / ${data.evaluations.limit}`} hint={`Interview answer evaluation budget used, including retries · ${data.evaluations.day}. Organization-wide.`} />
+      <StatCard label="Voice slots in use" value={`${data.voice.inUse} / ${data.voice.limit}`} hint="Reserved concurrent voice capacity across the organization; open segments, not a live participant count." />
     </div>
     <div className="grid gap-3 sm:grid-cols-3">
       {PRODUCTS.map(p => <StatCard key={p.id} label={`${p.label} ${p.id === 'prepare' ? 'journeys' : 'practices'}`} value={data.activity[p.id] ?? 0} />)}
@@ -78,7 +80,7 @@ export function DailyActivityView({ data }: { data: DailyActivity }) {
 }
 
 export function LearnerActivityView({ data }: { data: LearnerActivity }) {
-  const [selected, setSelected] = useState<{ row: LearnerUsage; feature: ScoredFeature } | null>(null)
+  const [selected, setSelected] = useState<{ row: LearnerUsage; feature: typeof PRODUCTS[number]['id']; best: boolean } | null>(null)
   return <><Card><CardHeader><CardTitle className="text-base">Learner feature usage</CardTitle><CardDescription>Attempts count saved practices; Prepare counts saved journeys. Best scores (/10) use valid, completed Elevate and Replay attempts in this period. Interviews has no overall score; Prepare scoring is N/A. Learners with zero usage are included.</CardDescription></CardHeader><CardContent>
     {data.learnersTruncated && <p className="mb-3 text-sm text-muted-foreground">Showing {data.learners.length} of {data.totalLearners} learners. Export to Excel for the full report (up to 10,000 learners).</p>}
     {data.learners.length === 0 ? <EmptyState>No learners match these filters.</EmptyState> : <Table className="min-w-[960px]">
@@ -86,19 +88,20 @@ export function LearnerActivityView({ data }: { data: LearnerActivity }) {
         <TableRow>{PRODUCTS.map(p => <FeatureHeaders key={p.id} prepare={p.id === 'prepare'} scored={p.id === 'elevate' || p.id === 'replay'} />)}</TableRow>
       </TableHeader>
       <TableBody>{data.learners.map((row, i) => <TableRow key={row.memberId ?? `former-${i}`}><TableCell><Who person={row} /></TableCell>
-        {PRODUCTS.map(p => <FeatureCells key={p.id} row={row} feature={p.id} onSelect={feature => setSelected({ row, feature })} />)}
+        {PRODUCTS.map(p => <FeatureCells key={p.id} row={row} feature={p.id} onSelect={(feature, best) => setSelected({ row, feature, best })} />)}
         <TableCell className="text-right tabular-nums">{row.practices}</TableCell><TableCell className="whitespace-nowrap">{row.lastActiveDay ?? '—'}</TableCell></TableRow>)}</TableBody>
     </Table>}
     <p className="mt-3 text-xs text-muted-foreground">Not scored: attempts without a valid completed assessment. Interviews has answer-level technical feedback, without an overall score. Prepare journey scores are not applicable; new journeys remain unavailable in organization workspaces.</p>
   </CardContent></Card>
     <Dialog open={selected !== null} onOpenChange={open => { if (!open) setSelected(null) }}>
-      {selected && <DialogContent><DialogHeader><DialogTitle>{selected.row.name} · Best {featureLabel(selected.feature)} score</DialogTitle>
-        <DialogDescription>Highest valid overall communication score from one completed attempt in the selected period.</DialogDescription></DialogHeader>
-        <div className="space-y-3"><p className="text-3xl font-semibold tabular-nums">{selected.row.scores[selected.feature].bestScore?.toFixed(1)} <span className="text-base text-muted-foreground">/ 10</span></p>
-          <p className="text-sm">Attempt date: {selected.row.scores[selected.feature].bestAttemptDay} · {data.range.timeZone}</p>
+      {selected && <DialogContent className="max-w-3xl max-h-[85vh] overflow-y-auto"><DialogHeader><DialogTitle>{selected.row.name} · {selected.best ? 'Best ' : ''}{featureLabel(selected.feature)} {selected.best ? 'score' : selected.feature === 'prepare' ? 'journeys' : 'attempts'}</DialogTitle>
+        <DialogDescription>{selected.best ? 'Highest valid overall communication score from one completed attempt in the selected period.' : 'Saved records matching this learner, product and report period. Open a record to review its details.'}</DialogDescription></DialogHeader>
+        {selected.best && (selected.feature === 'elevate' || selected.feature === 'replay') && <div className="space-y-2">
+          <p className="text-3xl font-semibold tabular-nums">{selected.row.scores[selected.feature].bestScore?.toFixed(1)} <span className="text-base text-muted-foreground">/ 10</span></p>
           <p className="text-sm">{selected.row.scores[selected.feature].scoredAttempts} of {selected.row[selected.feature]} attempts scored</p>
-          <p className="text-xs text-muted-foreground">Period: {data.range.from} to {data.range.to}. Equal best scores use the latest attempt date.</p>
-        </div>
+        </div>}
+        <p className="text-xs text-muted-foreground">Period: {data.range.from} to {data.range.to} · {data.range.timeZone}</p>
+        <AttemptList key={`${selected.row.memberId}:${selected.feature}:${selected.best}`} range={data.range} person={selected.row} feature={selected.feature} best={selected.best} />
       </DialogContent>}
     </Dialog>
   </>
@@ -108,11 +111,12 @@ function FeatureHeaders({ prepare, scored }: { prepare: boolean; scored: boolean
   return <><TableHead className="text-right">{prepare ? 'Journeys' : 'Attempts'}</TableHead><TableHead className="text-right whitespace-nowrap">{scored ? 'Best /10' : 'Best'}</TableHead></>
 }
 
-function FeatureCells({ row, feature, onSelect }: { row: LearnerUsage; feature: typeof PRODUCTS[number]['id']; onSelect: (feature: ScoredFeature) => void }) {
+function FeatureCells({ row, feature, onSelect }: { row: LearnerUsage; feature: typeof PRODUCTS[number]['id']; onSelect: (feature: typeof PRODUCTS[number]['id'], best: boolean) => void }) {
   const summary = feature === 'elevate' || feature === 'replay' ? row.scores[feature] : null
-  return <><TableCell className="text-right tabular-nums">{row[feature]}</TableCell><TableCell className="text-right">
+  return <><TableCell className="text-right tabular-nums">{row[feature] > 0 && row.memberId
+    ? <Button variant="link" className="h-auto p-0" aria-label={`${row.name}: view ${row[feature]} ${featureLabel(feature)} ${feature === 'prepare' ? 'journeys' : 'attempts'}`} onClick={() => onSelect(feature, false)}>{row[feature]}</Button> : row[feature]}</TableCell><TableCell className="text-right">
     {summary && summary.bestScore !== null && (feature === 'elevate' || feature === 'replay')
-      ? <><Button variant="link" className="h-auto p-0 tabular-nums" aria-label={`${row.name}: best ${featureLabel(feature)} score ${summary.bestScore.toFixed(1)} out of 10`} onClick={() => onSelect(feature)}>{summary.bestScore.toFixed(1)}</Button>
+      ? <><Button variant="link" className="h-auto p-0 tabular-nums" aria-label={`${row.name}: best ${featureLabel(feature)} score ${summary.bestScore.toFixed(1)} out of 10`} onClick={() => onSelect(feature, true)}>{summary.bestScore.toFixed(1)}</Button>
         <span className="block whitespace-nowrap text-xs text-muted-foreground">{summary.scoredAttempts} scored</span></>
       : <span className="whitespace-nowrap text-xs text-muted-foreground" aria-label={feature === 'interviews' ? 'No overall interview score' : feature === 'prepare' ? 'Journey scoring is not applicable' : undefined}>{feature === 'prepare' ? 'N/A' : summary && row[feature] > 0 ? 'Not scored' : '—'}</span>}
   </TableCell></>
@@ -144,13 +148,34 @@ export function ProgressPulseView({ data }: { data: PulseReport }) {
       : data.skills.map(s => <StatCard key={s.skill} label={skillLabel(s.skill)} value={s.average} hint={`${s.samples} scores · ${s.learners} learners`} />)}</div>
     <Card><CardHeader><CardTitle className="text-base">Average score by day</CardTitle><CardDescription>Communication practice from Elevate and Replay. Interview grading is reported separately.</CardDescription></CardHeader><CardContent>
       {scored === 0 ? <EmptyState>No scored days in this period.</EmptyState> : <div className="h-64"><ResponsiveContainer width="100%" height="100%">
-        <LineChart data={data.days}><CartesianGrid strokeDasharray="3 3" vertical={false} /><XAxis dataKey="day" tickFormatter={shortDay} fontSize={12} /><YAxis domain={[0, 100]} fontSize={12} /><Tooltip />
+        <LineChart data={data.days}><CartesianGrid strokeDasharray="3 3" vertical={false} /><XAxis dataKey="day" tickFormatter={shortDay} fontSize={12} /><YAxis domain={[0, 10]} fontSize={12} /><Tooltip />
           <Line dataKey="average" name="Average" stroke={COLORS[0]} strokeWidth={2} connectNulls={false} />
         </LineChart></ResponsiveContainer></div>}
     </CardContent></Card>
-    <Card><CardHeader><CardTitle className="text-base">Learners</CardTitle></CardHeader><CardContent>{data.learners.length === 0 ? <EmptyState>No learners were scored.</EmptyState> : <Table>
-      <TableHeader><TableRow><TableHead>Learner</TableHead><TableHead className="text-right">Average</TableHead><TableHead className="text-right">Scores</TableHead><TableHead>Last scored</TableHead></TableRow></TableHeader>
-      <TableBody>{data.learners.map((row, i) => <TableRow key={row.memberId ?? `former-${i}`}><TableCell><Who person={row} /></TableCell><TableCell className="text-right tabular-nums">{row.average}</TableCell><TableCell className="text-right tabular-nums">{row.samples}</TableCell><TableCell>{row.lastActiveDay}</TableCell></TableRow>)}</TableBody>
+    <Card><CardHeader><CardTitle className="text-base">Learners</CardTitle><CardDescription>Skill scores are individual measurements, not attempts. Average, strongest and focus skills use the selected period and skill filter, on a 0–10 scale.</CardDescription></CardHeader><CardContent>{data.learners.length === 0 ? <EmptyState>No learners were scored.</EmptyState> : <Table>
+      <TableHeader><TableRow><TableHead>Learner</TableHead><TableHead className="text-right">Average /10</TableHead><TableHead className="text-right">Scored sessions</TableHead><TableHead className="text-right">Skill scores</TableHead><TableHead>Strongest skill</TableHead><TableHead>Focus skill</TableHead><TableHead>Last scored</TableHead></TableRow></TableHeader>
+      <TableBody>{data.learners.map((row, i) => <TableRow key={row.memberId ?? `former-${i}`}><TableCell><Who person={row} /></TableCell><TableCell className="text-right tabular-nums">{row.average}</TableCell><TableCell className="text-right tabular-nums">{row.scoredSessions}</TableCell><TableCell className="text-right tabular-nums">{row.samples}</TableCell><TableCell>{row.strongestSkill ? `${skillLabel(row.strongestSkill.skill)} · ${row.strongestSkill.average.toFixed(1)}` : '—'}</TableCell><TableCell>{row.focusSkill ? `${skillLabel(row.focusSkill.skill)} · ${row.focusSkill.average.toFixed(1)}` : '—'}</TableCell><TableCell>{row.lastActiveDay}</TableCell></TableRow>)}</TableBody>
     </Table>}</CardContent></Card>
   </div>
+}
+
+
+interface AttemptPage { items: Array<{ id: string; name: string | null; day: string; status: string; score: number | null }>; nextCursor: string | null; bestAttemptId: string | null }
+function AttemptList({ range, person, feature, best }: { range: Range; person: Person; feature: string; best: boolean }) {
+  const [after, setAfter] = useState<string>()
+  const query = new URLSearchParams({ learner: person.memberId ?? '', product: feature, from: range.from, to: range.to, ...(best ? { best: 'true' } : {}), ...(after ? { after } : {}) })
+  const { data, error, loading } = useWorkspaceData<AttemptPage>(person.memberId ? `/api/workspaces/current/admin/practice-attempts?${query}` : null)
+  const workspace = getActiveWorkspace()
+  const href = (id: string) => {
+    const path = feature === 'replay' ? `replay/${encodeURIComponent(id)}` : feature === 'prepare' ? `prepare/interviews/${encodeURIComponent(id)}` : `${feature}/playback/${encodeURIComponent(id)}`
+    return `/w/${encodeURIComponent(workspace!.slug)}/${path}`
+  }
+  return <div className="space-y-3"><ErrorAlert error={error} />{loading ? <Loading label="Loading saved records" /> : data && <>
+    {data.items.length === 0 ? <EmptyState>No matching records remain. Refresh the report if records were removed or changed.</EmptyState> : <Table>
+      <TableHeader><TableRow><TableHead>Session / journey</TableHead><TableHead>Date</TableHead><TableHead>Status</TableHead><TableHead>Score /10</TableHead><TableHead>Review</TableHead></TableRow></TableHeader>
+      <TableBody>{data.items.map(item => <TableRow key={item.id}><TableCell>{item.name || `${featureLabel(feature)} practice`}</TableCell><TableCell className="whitespace-nowrap">{item.day}</TableCell><TableCell>{item.status}</TableCell><TableCell>{item.score === null ? (feature === 'interviews' || feature === 'prepare' ? 'N/A' : 'Not scored') : item.score.toFixed(1)}</TableCell>
+        <TableCell>{workspace && <Button asChild variant="link" className="h-auto p-0"><a href={href(item.id)} target="_blank" rel="noopener noreferrer">Open {feature === 'prepare' ? 'journey' : 'session'}</a></Button>}</TableCell></TableRow>)}</TableBody>
+    </Table>}
+    <div className="flex gap-2">{after && <Button variant="outline" onClick={() => setAfter(undefined)}>Latest records</Button>}{data.nextCursor && <Button variant="outline" onClick={() => setAfter(data.nextCursor!)}>More records</Button>}</div>
+  </>}</div>
 }

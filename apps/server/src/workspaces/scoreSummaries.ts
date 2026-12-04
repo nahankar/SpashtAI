@@ -43,11 +43,11 @@ export function replayReportScore(result: Record<string, unknown>, selection: un
   } catch { return null } // malformed evidence is unscored, never a guessed grade
 }
 
-function record(summary: ScoreSummary, value: number | null, day: string) {
+function record(summary: ScoreSummary, value: number | null, day: string, onBest: () => void) {
   if (value === null || !Number.isFinite(value) || value < 0 || value > 10) return
   summary.scoredAttempts += 1
-  if (summary.bestScore === null || value > summary.bestScore || (value === summary.bestScore && day > (summary.bestAttemptDay ?? ''))) {
-    summary.bestScore = value; summary.bestAttemptDay = day
+  if (summary.bestScore === null || value > summary.bestScore || (value === summary.bestScore && day >= (summary.bestAttemptDay ?? ''))) {
+    summary.bestScore = value; summary.bestAttemptDay = day; onBest()
   }
 }
 
@@ -56,7 +56,7 @@ function record(summary: ScoreSummary, value: number | null, day: string) {
  * Only the numeric summaries leave this function. Replay's stored evidence is checked locally
  * by the canonical result reader; no transcripts, evidence, answers or recordings reach AI.
  */
-export async function learnerScoreSummaries(tx: WorkspaceTx, f: ResolvedFilters, userIds: string[]) {
+export async function learnerScoreSummaries(tx: WorkspaceTx, f: ResolvedFilters, userIds: string[], bestIds?: Map<string, Partial<Record<keyof LearnerScores, string>>>) {
   const scores = new Map(userIds.map(id => [id, emptyLearnerScores()]))
   if (!userIds.length || (f.product && !['elevate', 'replay'].includes(f.product))) return scores
   await tx.$queryRaw`SELECT set_config('app.workspace_reader', 'practice_review', true)`
@@ -74,7 +74,7 @@ export async function learnerScoreSummaries(tx: WorkspaceTx, f: ResolvedFilters,
             AND s."discardedAt" IS NULL AND s."endedAt" IS NOT NULL AND s.id > ${cursor}
             AND ((s."startedAt" AT TIME ZONE 'UTC') AT TIME ZONE ${f.timeZone})::date BETWEEN ${f.from}::date AND ${f.to}::date
           ORDER BY s.id LIMIT ${size}`
-        rows.forEach(row => record(scores.get(row.userId)!.elevate, elevateReportScore(row.skillScores, row.processingStatus), row.day))
+        rows.forEach(row => record(scores.get(row.userId)!.elevate, elevateReportScore(row.skillScores, row.processingStatus), row.day, () => bestIds?.set(row.userId, { ...bestIds.get(row.userId), elevate: row.id })))
         if (rows.length < size) break
         cursor = rows.at(-1)!.id
       }
@@ -91,7 +91,7 @@ export async function learnerScoreSummaries(tx: WorkspaceTx, f: ResolvedFilters,
             AND s.status='completed' AND s.id > ${cursor}
             AND ((s."createdAt" AT TIME ZONE 'UTC') AT TIME ZONE ${f.timeZone})::date BETWEEN ${f.from}::date AND ${f.to}::date
           ORDER BY s.id LIMIT ${size}`
-        rows.forEach(row => record(scores.get(row.userId)!.replay, replayReportScore(row, row.learnerSelection), row.day))
+        rows.forEach(row => record(scores.get(row.userId)!.replay, replayReportScore(row, row.learnerSelection), row.day, () => bestIds?.set(row.userId, { ...bestIds.get(row.userId), replay: row.id })))
         if (rows.length < size) break
         cursor = rows.at(-1)!.id
       }

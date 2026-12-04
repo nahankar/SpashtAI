@@ -78,7 +78,7 @@ export async function workspaceExport(tx: WorkspaceTx, scope: Scope, report: Exp
     } else {
       addExportSheet(workbook, 'Skills', ['Skill', 'Average', 'Samples', 'Learners'], data.skills.map(r => [r.skill, r.average, r.samples, r.learners]))
       addExportSheet(workbook, 'Daily', ['Day', 'Average', 'Samples'], data.days.map(r => [r.day, r.average, r.samples]))
-      addExportSheet(workbook, 'By learner', ['Name', 'Email', 'Role', 'Average', 'Samples', 'Last active day'], data.learners.map(r => [r.name, r.email, r.role, r.average, r.samples, r.lastActiveDay]))
+      addExportSheet(workbook, 'By learner', ['Name', 'Email', 'Role', 'Average (/10)', 'Scored sessions', 'Skill scores', 'Strongest skill', 'Strongest skill average', 'Focus skill', 'Focus skill average', 'Last scored day'], data.learners.map(r => [r.name, r.email, r.role, r.average, r.scoredSessions, r.samples, r.strongestSkill?.skill ?? null, r.strongestSkill?.average ?? null, r.focusSkill?.skill ?? null, r.focusSkill?.average ?? null, r.lastActiveDay]))
       rowCount = data.skills.length + data.days.length + data.learners.length
     }
   }

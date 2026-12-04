@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { LearnerActivityView, type FeatureUsage } from './reports'
+import { LearnerActivityView, ProgressPulseView, type FeatureUsage } from './reports'
 
 describe('learner attempts and best-score presentation', () => {
   it('distinguishes a valid zero score, a missing assessment, no attempts and unsupported scoring', () => {
@@ -20,11 +20,29 @@ describe('learner attempts and best-score presentation', () => {
     const html = renderToStaticMarkup(<LearnerActivityView data={data} />)
     expect(html).toContain('Neelesh: best Elevate score 8.2 out of 10')
     expect(html).toContain('3 scored')
+    expect(html).toContain('Neelesh: view 5 Elevate attempts')
+    expect(html).toContain('Neelesh: view 3 Prepare journeys')
     expect(html).toContain('Asha: best Replay score 0.0 out of 10')
     expect(html).toContain('Not scored')
     expect(html).toContain('No overall interview score')
     expect(html).toContain('Journey scoring is not applicable')
     expect(html).toContain('Ravi')
     expect(html).not.toContain('No learners match')
+  })
+})
+
+
+describe('Progress Pulse sample explanation', () => {
+  it('separates two sessions from their six skill measurements', () => {
+    const html = renderToStaticMarkup(<ProgressPulseView data={{
+      range: {from:'2026-11-05',to:'2026-12-04',timeZone:'Asia/Kolkata',learner:null,product:null,skill:null},
+      skills:[],days:[],learners:[{memberId:'m',name:'Example learner',email:null,role:'LEARNER',average:7.2,samples:6,scoredSessions:2,
+        strongestSkill:{skill:'clarity',average:8.2},focusSkill:{skill:'structure',average:6.5},lastActiveDay:'2026-12-04'}],
+    }} />)
+    expect(html).toContain('Scored sessions')
+    expect(html).toContain('Skill scores')
+    expect(html).toContain('Clarity · 8.2')
+    expect(html).toContain('Structure · 6.5')
+    expect(html).toContain('Average /10')
   })
 })
