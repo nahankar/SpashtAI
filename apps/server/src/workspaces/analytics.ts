@@ -214,16 +214,20 @@ export async function workspaceFeatureUsage(tx: WorkspaceTx, scope: Scope, input
   }
 }
 
+function progressPulseBase(scope: Scope, f: ResolvedFilters) {
+  const sources = f.product ? [f.product] : ['elevate', 'replay']
+  return Prisma.sql`FROM (WITH members AS MATERIALIZED (
+      SELECT "userId" FROM "WorkspaceMember" WHERE "workspaceId"=${scope.workspace.id} AND role='LEARNER'
+    ) SELECT p.* FROM "ProgressPulse" p JOIN members m ON m."userId"=p."userId" WHERE p."workspaceId"=${scope.workspace.id}) pulse WHERE "workspaceId" = ${scope.workspace.id} AND source IN (${Prisma.join(sources)})
+    ${f.skill ? Prisma.sql`AND skill = ${f.skill}` : Prisma.empty} AND ${inRange('recordedAt', f)} ${learnerClause(f)}`
+}
+
 export async function workspaceProgressPulse(tx: WorkspaceTx, scope: Scope, input: unknown, exporting = false) {
   await asWorkspaceManager(tx, scope)
   const f = await resolveFilters(tx, scope, input)
   if (f.product === 'interviews' || f.product === 'prepare') throw new WorkspaceError(400, 'PULSE_SOURCE_UNSUPPORTED', 'Progress Pulse covers Elevate and Replay communication practice')
   // Communication Pulse only: technical interview grading is reported separately and never mixed in.
-  const sources = f.product ? [f.product] : ['elevate', 'replay']
-  const base = Prisma.sql`FROM (WITH members AS MATERIALIZED (
-      SELECT "userId" FROM "WorkspaceMember" WHERE "workspaceId"=${scope.workspace.id} AND role='LEARNER'
-    ) SELECT p.* FROM "ProgressPulse" p JOIN members m ON m."userId"=p."userId" WHERE p."workspaceId"=${scope.workspace.id}) pulse WHERE "workspaceId" = ${scope.workspace.id} AND source IN (${Prisma.join(sources)})
-    ${f.skill ? Prisma.sql`AND skill = ${f.skill}` : Prisma.empty} AND ${inRange('recordedAt', f)} ${learnerClause(f)}`
+  const base = progressPulseBase(scope, f)
   const [skills, daily, byLearner] = await Promise.all([
     tx.$queryRaw<Array<{ skill: string; average: number; samples: bigint; learners: bigint }>>`
       SELECT skill, avg(score)::float8 AS average, count(*) AS samples, count(DISTINCT "userId") AS learners ${base} GROUP BY skill ORDER BY skill`,
@@ -235,6 +239,31 @@ export async function workspaceProgressPulse(tx: WorkspaceTx, scope: Scope, inpu
   const who = await identities(tx, scope.workspace.id, byLearner.map(row => row.userId))
   const learnerSkills = await tx.$queryRaw<Array<{userId: string; skill: string; average: number}>>`
     SELECT "userId", skill, avg(score)::float8 AS average ${base} GROUP BY "userId", skill ORDER BY average DESC, skill`
+  // Compare first/latest rated sessions within each product using only their shared skills.
+  const changes = await tx.$queryRaw<Array<{userId: string; source: string; change: number | null; sessions: bigint; comparableSkills: bigint}>>`
+    WITH ratings AS MATERIALIZED (
+      SELECT "userId", source, "sessionId", skill, avg(score)::float8 AS score, max("recordedAt") AS at
+      ${base} AND "sessionId" IS NOT NULL GROUP BY "userId", source, "sessionId", skill
+    ), sessions AS (
+      SELECT "userId", source, "sessionId", max(at) AS at FROM ratings GROUP BY "userId", source, "sessionId"
+    ), ranked AS (
+      SELECT *, first_value("sessionId") OVER (PARTITION BY "userId", source ORDER BY at, "sessionId") AS first,
+        first_value("sessionId") OVER (PARTITION BY "userId", source ORDER BY at DESC, "sessionId" DESC) AS last,
+        count(*) OVER (PARTITION BY "userId", source) AS sessions FROM sessions
+    ), pairs AS (SELECT DISTINCT "userId", source, first, last, sessions FROM ranked)
+    SELECT p."userId", p.source, p.sessions,
+      CASE WHEN p.sessions > 1 THEN avg(b.score-a.score)::float8 ELSE NULL END AS change,
+      count(b.skill) AS "comparableSkills"
+    FROM pairs p LEFT JOIN ratings a ON a."userId"=p."userId" AND a.source=p.source AND a."sessionId"=p.first
+    LEFT JOIN ratings b ON b."userId"=p."userId" AND b.source=p.source AND b."sessionId"=p.last AND b.skill=a.skill
+    GROUP BY p."userId", p.source, p.sessions ORDER BY p."userId", p.source`
+  const changeMap = new Map<string, Array<{source: string; change: number | null; sessions: number; comparableSkills: number}>>()
+  for (const row of changes) {
+    const rows = changeMap.get(row.userId) ?? []
+    rows.push({ source: row.source, change: row.change === null ? null : Math.round(row.change * 10) / 10,
+      sessions: Number(row.sessions), comparableSkills: Number(row.comparableSkills) })
+    changeMap.set(row.userId, rows)
+  }
   const skillMap = new Map<string, typeof learnerSkills>()
   for (const row of learnerSkills) { const rows = skillMap.get(row.userId) ?? []; rows.push(row); skillMap.set(row.userId, rows) }
   const extremes = (userId: string) => {
@@ -250,7 +279,7 @@ export async function workspaceProgressPulse(tx: WorkspaceTx, scope: Scope, inpu
       const row = daily.find(r => r.day === d)
       return { day: d, average: row ? round(row.average) : null, samples: Number(row?.samples ?? 0) }
     }),
-    learners: byLearner.map(row => ({ ...who(row.userId), average: round(row.average), samples: Number(row.samples), scoredSessions: Number(row.sessions), ...extremes(row.userId), lastActiveDay: row.lastDay })),
+    learners: byLearner.map(row => ({ ...who(row.userId), average: round(row.average), samples: Number(row.samples), scoredSessions: Number(row.sessions), progress: changeMap.get(row.userId) ?? [], ...extremes(row.userId), lastActiveDay: row.lastDay })),
   }
 }
 
@@ -331,4 +360,41 @@ export async function workspacePracticeAttempts(tx: WorkspaceTx, scope: Scope, i
     }
   } finally { await tx.$queryRaw`SELECT set_config('app.workspace_reader', 'manager', true)` }
   return { range: presentRange(f), items: items.slice(0, 50), nextCursor: items.length > 50 ? items[49].id : null, bestAttemptId }
+}
+
+
+/** The exact distinct source/session pairs counted in the filtered Progress Pulse report. */
+export async function workspacePulseSessions(tx: WorkspaceTx, scope: Scope, input: unknown) {
+  await asWorkspaceManager(tx, scope)
+  const { after, ...filters } = z.object({ after: z.string().max(512).optional() }).passthrough().parse(input)
+  const f = await resolveFilters(tx, scope, filters)
+  if (!f.learner) throw new WorkspaceError(400, 'LEARNER_REQUIRED', 'Choose a learner')
+  if (f.product && !['elevate', 'replay'].includes(f.product)) throw new WorkspaceError(400, 'PULSE_SOURCE_UNSUPPORTED', 'Progress Pulse covers Elevate and Replay')
+  const where = await fieldMemberWhere(tx, scope, f.fields)
+  const member = await tx.workspaceMember.findFirst({ where: { ...where, id: f.learner.memberId, workspaceId: scope.workspace.id, role: 'LEARNER' } })
+  if (!member) throw new WorkspaceError(404, 'LEARNER_NOT_FOUND', 'Learner not found in this workspace')
+  let cursor: {source: string; id: string} | null = null
+  if (after) {
+    try { cursor = z.object({ source: z.enum(['elevate', 'replay']), id: idSchema }).strict().parse(JSON.parse(Buffer.from(after, 'base64url').toString())) }
+    catch { throw new WorkspaceError(400, 'INVALID_CURSOR', 'This session page is not valid. Reopen the list.') }
+  }
+  const base = progressPulseBase(scope, f)
+  const rows = await tx.$queryRaw<Array<{ source: string; id: string; day: string; score: number; samples: bigint }>>`
+    SELECT source, "sessionId" AS id, max(${dayOf('recordedAt', f)}) AS day, avg(score)::float8 AS score, count(*) AS samples
+    ${base} AND "sessionId" IS NOT NULL
+    ${cursor ? Prisma.sql`AND (source, "sessionId") > (${cursor.source}, ${cursor.id})` : Prisma.empty}
+    GROUP BY source, "sessionId" ORDER BY source, "sessionId" LIMIT 51`
+  const page = rows.slice(0, 50)
+  await tx.$queryRaw`SELECT set_config('app.workspace_reader', 'practice_review', true)`
+  const metadata = new Map<string, { name: string | null; status: string }>()
+  try {
+    const voice = await tx.session.findMany({ where: { workspaceId: scope.workspace.id, userId: member.userId, purpose: 'COMMUNICATION', discardedAt: null, id: { in: page.filter(r => r.source === 'elevate').map(r => r.id) } }, select: { id: true, sessionName: true, endedAt: true } })
+    const replay = await tx.replaySession.findMany({ where: { workspaceId: scope.workspace.id, userId: member.userId, purpose: 'COMMUNICATION', id: { in: page.filter(r => r.source === 'replay').map(r => r.id) } }, select: { id: true, sessionName: true, status: true } })
+    voice.forEach(r => metadata.set(`elevate:${r.id}`, { name: r.sessionName, status: r.endedAt ? 'Completed' : 'Open' }))
+    replay.forEach(r => metadata.set(`replay:${r.id}`, { name: r.sessionName, status: r.status }))
+  } finally { await tx.$queryRaw`SELECT set_config('app.workspace_reader', 'manager', true)` }
+  return { range: presentRange(f), items: page.map(r => ({ id: r.id, source: r.source, day: r.day,
+    name: metadata.get(`${r.source}:${r.id}`)?.name ?? null, status: metadata.get(`${r.source}:${r.id}`)?.status ?? 'Unavailable',
+    available: metadata.has(`${r.source}:${r.id}`), score: Math.round(r.score * 10) / 10, samples: Number(r.samples) })),
+    nextCursor: rows.length > 50 ? Buffer.from(JSON.stringify({source: page[49].source, id: page[49].id})).toString('base64url') : null }
 }

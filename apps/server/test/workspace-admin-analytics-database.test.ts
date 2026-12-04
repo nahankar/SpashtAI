@@ -602,6 +602,64 @@ suite('organization admin reports and AI Analytics', () => {
     }
   }, 60000)
 
+  it('compares shared skills within a product and opens exactly the filtered Pulse sessions', async () => {
+    const ws = await admin.workspace.create({ data: { kind: 'ORGANIZATION', name: 'Pulse progress', slug: `${tag}-progress`, timeZone: tz } })
+    try {
+      for (const [who, role] of [['owner', 'OWNER'], ['learner', 'LEARNER'], ['second', 'LEARNER']] as const) {
+        members[`${ws.id}:${who}`] = (await admin.workspaceMember.create({ data: { workspaceId: ws.id, userId: users[who], role, state: 'ACTIVE', acceptedAt: new Date() } })).id
+      }
+      const owner = { workspaceId: ws.id, workspaceKind: 'ORGANIZATION' as const, userId: users.learner }
+      const e1 = await admin.session.create({data:{...owner,module:'elevate',startedAt:at('2026-09-01T00:00:00Z'),endedAt:at('2026-09-01T00:05:00Z')}})
+      const e2 = await admin.session.create({data:{...owner,module:'elevate',endedAt:at('2026-11-03T00:05:00Z')}})
+      const r1 = await admin.replaySession.create({data:{...owner,meetingType:'standup',userRole:'host',status:'completed'}})
+      const r2 = await admin.replaySession.create({data:{...owner,meetingType:'standup',userRole:'host',status:'completed'}})
+      const ratings = (source: string, sessionId: string, recordedAt: Date, values: Record<string, number>) => Object.entries(values).map(([skill,score])=>({...owner,source,sessionId,recordedAt,skill,score}))
+      await admin.progressPulse.createMany({data:[
+        ...ratings('elevate',e1.id,at('2026-11-01T11:00:00Z'),{clarity:6,confidence:7,pacing:10}),
+        ...ratings('elevate',e2.id,at('2026-11-02T12:00:00Z'),{clarity:7,confidence:8}),
+        ...ratings('replay',r1.id,at('2026-11-01T11:00:00Z'),{clarity:8}),
+        ...ratings('replay',r2.id,at('2026-11-02T12:00:00Z'),{confidence:7}),
+      ]})
+      const query = `${range}&learner=${members[`${ws.id}:learner`]}`
+      const pulse = () => api.get(`/api/workspaces/current/admin/progress-pulse?${query}`).set(token(ws.id,'owner'))
+      const list = (extra='') => api.get(`/api/workspaces/current/admin/progress-pulse/sessions?${query}${extra}`).set(token(ws.id,'owner'))
+      const progress = await pulse()
+      expect(progress.status).toBe(200)
+      expect(progress.body.learners[0]).toMatchObject({scoredSessions:4,progress:[
+        {source:'elevate',change:1,sessions:2,comparableSkills:2},
+        {source:'replay',change:null,sessions:2,comparableSkills:0},
+      ]})
+      const sessions = await list()
+      expect(sessions.status).toBe(200)
+      expect(sessions.body.items).toHaveLength(4)
+      expect(sessions.body.items.find((r:{id:string})=>r.id===e1.id)).toMatchObject({source:'elevate',available:true,day:'2026-11-02',samples:3})
+      expect(Object.keys(sessions.body.items[0]).sort()).toEqual(['available','day','id','name','samples','score','source','status'])
+      const clarity = await list('&skill=clarity&product=elevate')
+      expect(clarity.body.items).toHaveLength(2)
+      expect(clarity.body.items.every((r:{samples:number;source:string})=>r.samples===1&&r.source==='elevate')).toBe(true)
+      expect((await list('&skill=pacing')).body.items).toHaveLength(1)
+      const onlyOne = await api.get(`/api/workspaces/current/admin/progress-pulse?${query}&skill=pacing`).set(token(ws.id,'owner'))
+      expect(onlyOne.body.learners[0].progress).toEqual([{source:'elevate',change:null,sessions:1,comparableSkills:1}])
+      await admin.progressPulse.updateMany({where:{workspaceId:ws.id,sessionId:e2.id,skill:'clarity'},data:{score:5}})
+      await admin.progressPulse.updateMany({where:{workspaceId:ws.id,sessionId:e2.id,skill:'confidence'},data:{score:6}})
+      expect((await pulse()).body.learners[0].progress[0]).toMatchObject({source:'elevate',change:-1,comparableSkills:2})
+
+      expect((await list('&product=interviews')).status).toBe(400)
+      expect((await list('&after=not-a-cursor')).status).toBe(400)
+      expect((await api.get(`/api/workspaces/current/admin/progress-pulse/sessions?${query}`).set(token(ws.id,'learner'))).status).toBe(403)
+      expect((await api.get(`/api/workspaces/current/admin/progress-pulse/sessions?${range}&learner=${members[`${alpha}:learner`]}`).set(token(ws.id,'owner'))).status).toBe(404)
+      // One source remains in the aggregate history, but its tombstoned practice cannot be opened.
+      await admin.session.update({where:{id:e1.id},data:{discardedAt:new Date(),deletionStatus:'pending'}})
+      expect((await list()).body.items.find((r:{id:string})=>r.id===e1.id)).toMatchObject({available:false,status:'Unavailable',name:null})
+      const ids = Array.from({length:52},(_,i)=>`${tag}-pulse-page-${String(i).padStart(3,'0')}`)
+      await admin.session.createMany({data:ids.map(id=>({...owner,id,module:'elevate',endedAt:new Date()}))})
+      await admin.progressPulse.createMany({data:ids.flatMap(id=>ratings('elevate',id,at('2026-11-02T12:00:00Z'),{clarity:7}))})
+      const page=await list(); expect(page.body.items).toHaveLength(50); expect(page.body.nextCursor).toBeTruthy()
+      const next=await list('&after='+encodeURIComponent(page.body.nextCursor));expect(next.status).toBe(200);expect(next.body.items).toHaveLength(6);expect(next.body.nextCursor).toBeNull()
+      expect(next.body.items.every((r:{source:string;id:string})=>!page.body.items.some((p:{source:string;id:string})=>p.id===r.id&&p.source===r.source))).toBe(true)
+    } finally { await admin.workspace.delete({where:{id:ws.id}}) }
+  })
+
   it('paginates metadata drill-down without leaking other learners or ignoring field filters', async () => {
     const ids = Array.from({length: 52}, (_, i) => `${tag}-drill-${String(i).padStart(3, '0')}`)
     await admin.session.createMany({ data: ids.map(id => ({ id, workspaceId: alpha, workspaceKind: 'ORGANIZATION' as const, userId: users.learner, module: 'elevate', startedAt: at('2026-11-01T11:00:00Z') })) })

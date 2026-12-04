@@ -78,3 +78,36 @@ postman directory; preserve it. Reuse local OpenAPI and saved database/API tests
 - Validation scripts and output remain local under `/private/tmp/spasht-admin-nav-*`;
   production checks changed no learner records, saved reports or configuration.
   The Excel download produces its normal content-free export audit.
+
+## Usability follow-up contract
+
+Scored-session drill-down uses GET `/api/workspaces/current/admin/progress-pulse/sessions`.
+It requires an active workspace Owner/Admin and a current learner membership. Date,
+product, skill and custom-field filters exactly match Progress Pulse; dates select
+rating recording days, not practice start days. Distinct source/session pairs are
+paged 50 at a time with an opaque cursor. Each row returns only source, id, name,
+last rating day, status, average selected skill score, skill-score count and whether
+the source session remains available. Missing/deleted source records stay visible
+as unavailable, preserving the report count without linking to inaccessible data.
+No transcripts, answers, recordings or model payloads are returned. Review links
+use existing product routes and permissions. No quota or scoring changes.
+
+The user requested removing rating-count metrics. The learner table and its Excel
+sheet therefore replace the raw count with Improvement. The API retains existing
+samples fields for compatibility. Improvement is the latest minus first session's
+mean over their shared skills, separately for Elevate and Replay, within the report's
+rating-recorded dates. It is an absolute change out of 10, not a percentage or a
+weighted overall score. A single session shows Needs 2 scored sessions; two with no
+shared skills show No shared skills. Equal recording timestamps use stable session
+ID order. Positive, negative and genuine zero changes remain numeric in Excel.
+
+Follow-up verification: 24 database/report/XLSX cases, 654 server regression checks
+and 48 workspace UI checks passed; 335 optional/database checks skipped in the
+unconfigured server suite. Both builds, web typecheck and changed-file lint pass.
+The dedicated cases cover product separation, shared-skill comparisons, decline,
+one-session/no-shared-skill states, metadata-only responses, date and skill filters,
+missing source records, cross-tenant/learner denial and 50-row cursor pagination.
+Browser verified all four practice cards and all available skill cards in a single
+desktop row, the label above the learner control, visible View buttons, Open session
+buttons and the Progress Pulse scored-session list. Smaller screens scroll the
+single-row card strips horizontally instead of squeezing cards or wrapping them.

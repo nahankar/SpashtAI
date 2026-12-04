@@ -2297,7 +2297,7 @@
     "/api/workspaces/current/admin/progress-pulse": {
       "get": {
         "summary": "Progress Pulse skill averages and trend (Elevate and Replay)",
-        "description": "Aggregate rows of this organization only, with allowlisted columns; no transcripts, answers or recordings. Days are bucketed in the organization time zone and zero-filled. Skill score samples are individual measurements, not attempts. Learner rows additionally expose scoredSessions (distinct non-null source/session IDs), strongestSkill and focusSkill (skill and average, or null), calculated within the selected filters. All averages use a 0\u201310 scale. Only current learner memberships are included.",
+        "description": "Aggregate rows of this organization only, with allowlisted columns; no transcripts, answers or recordings. Days are bucketed in the organization time zone and zero-filled. Skill score samples are individual measurements, not attempts. Learner rows additionally expose scoredSessions (distinct non-null source/session IDs), strongestSkill and focusSkill (skill and average, or null), calculated within the selected filters. All averages use a 0\u201310 scale. Only current learner memberships are included. Learner rows add progress: an array of source, change (nullable number), sessions and comparableSkills. Change compares first/latest rated sessions within each product using only shared assessed skills; it is null when fewer than two sessions or no shared skills exist. The UI and learner Excel replace raw rating counts with this measure.",
         "security": [
           {
             "workspace": []
@@ -3487,6 +3487,173 @@
                             ],
                             "minimum": 0,
                             "maximum": 10
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing/invalid filters or unsupported best-score product"
+          },
+          "403": {
+            "description": "Active manager required"
+          },
+          "404": {
+            "description": "No matching learner in this workspace"
+          }
+        }
+      }
+    },
+    "/api/workspaces/current/admin/progress-pulse/sessions": {
+      "get": {
+        "summary": "Review the distinct sessions counted by Progress Pulse",
+        "description": "Active workspace Owner/Admin and learner membership required. Uses Progress Pulse rating-recorded dates and product, skill and custom-field filters. Returns distinct source/session pairs, 50 per page. Missing or deleted source sessions have available=false and cannot be opened. Metadata and numeric skill averages only; no transcript, answers or recordings.",
+        "security": [
+          {
+            "workspace": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 90,
+              "default": 30
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Day"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Day"
+            }
+          },
+          {
+            "name": "learner",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Workspace member ID; never a user ID from another scope."
+          },
+          {
+            "name": "product",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "elevate",
+                "replay"
+              ]
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "skill",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Filtered scored-session metadata page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "range",
+                    "items",
+                    "nextCursor"
+                  ],
+                  "properties": {
+                    "range": {
+                      "type": "object"
+                    },
+                    "nextCursor": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "items": {
+                      "type": "array",
+                      "maxItems": 50,
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "id",
+                          "source",
+                          "day",
+                          "name",
+                          "status",
+                          "available",
+                          "score",
+                          "samples"
+                        ],
+                        "additionalProperties": false,
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "source": {
+                            "type": "string",
+                            "enum": [
+                              "elevate",
+                              "replay"
+                            ]
+                          },
+                          "day": {
+                            "$ref": "#/components/schemas/Day"
+                          },
+                          "name": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "status": {
+                            "type": "string"
+                          },
+                          "available": {
+                            "type": "boolean"
+                          },
+                          "score": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 10,
+                            "description": "Average selected skill rating, not an overall session score"
+                          },
+                          "samples": {
+                            "type": "integer",
+                            "minimum": 1
                           }
                         }
                       }

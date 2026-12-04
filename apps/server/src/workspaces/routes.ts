@@ -114,6 +114,7 @@ const scoreReportOptions = { timeoutMs: 30000, consistentSnapshot: true }
 workspaceRouter.get('/current/admin/activity/learners', scoped((tx, scope, req) => analytics.workspaceLearnerActivity(tx, scope, req.query), scoreReportOptions))
 workspaceRouter.get('/current/admin/feature-usage', scoped((tx, scope, req) => analytics.workspaceFeatureUsage(tx, scope, req.query), scoreReportOptions))
 workspaceRouter.get('/current/admin/practice-attempts', scoped((tx, scope, req) => analytics.workspacePracticeAttempts(tx, scope, req.query), scoreReportOptions))
+workspaceRouter.get('/current/admin/progress-pulse/sessions', scoped((tx, scope, req) => analytics.workspacePulseSessions(tx, scope, req.query), scoreReportOptions))
 workspaceRouter.get('/current/admin/progress-pulse', scoped((tx, scope, req) => analytics.workspaceProgressPulse(tx, scope, req.query), scoreReportOptions))
 workspaceRouter.get('/current/admin/feedback', scoped((tx, scope, req) => analytics.workspaceFeedback(tx, scope, req.query)))
 workspaceRouter.post('/current/admin/analytics/interpret', workspaceAnalyticsLimiter, route(async req => {

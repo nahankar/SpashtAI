@@ -55,7 +55,7 @@ export function MemberSelect({ value, onChange, label = 'Learner', allLabel = 'A
   const items = data?.items ?? []
   const current = items.find(m => m.id === value) ?? (selected?.id === value ? selected : null)
   function choose(member: MemberOption | null) { setSelected(member); onChange(member?.id); setOpen(false); setQ('') }
-  return <div className="space-y-1.5 min-w-[14rem]">
+  return <div className="flex min-w-[14rem] flex-col items-stretch gap-1.5">
     <Label>{label}</Label>
     <DropdownMenu open={open} onOpenChange={setOpen}>
       <DropdownMenuTrigger asChild><Button variant="outline" aria-label={label} className="w-64 justify-between font-normal">

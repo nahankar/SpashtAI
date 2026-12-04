@@ -36,13 +36,16 @@ describe('Progress Pulse sample explanation', () => {
   it('separates two sessions from their six skill measurements', () => {
     const html = renderToStaticMarkup(<ProgressPulseView data={{
       range: {from:'2026-11-05',to:'2026-12-04',timeZone:'Asia/Kolkata',learner:null,product:null,skill:null},
-      skills:[],days:[],learners:[{memberId:'m',name:'Example learner',email:null,role:'LEARNER',average:7.2,samples:6,scoredSessions:2,
+      skills:[],days:[],learners:[{memberId:'m',name:'Example learner',email:null,role:'LEARNER',average:7.2,samples:6,scoredSessions:2,progress:[{source:'elevate',change:0.8,sessions:2,comparableSkills:5}],
         strongestSkill:{skill:'clarity',average:8.2},focusSkill:{skill:'structure',average:6.5},lastActiveDay:'2026-12-04'}],
     }} />)
     expect(html).toContain('Scored sessions')
-    expect(html).toContain('Skill scores')
+    expect(html).toContain('Improvement')
+    expect(html).not.toContain('Skill scores</th>')
     expect(html).toContain('Clarity · 8.2')
     expect(html).toContain('Structure · 6.5')
     expect(html).toContain('Average /10')
+    expect(html).toContain('↑ +0.8')
+    expect(html).toContain('Example learner: view 2 scored sessions')
   })
 })
