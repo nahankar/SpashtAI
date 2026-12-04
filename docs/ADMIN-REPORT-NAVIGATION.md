@@ -111,3 +111,26 @@ Browser verified all four practice cards and all available skill cards in a sing
 desktop row, the label above the learner control, visible View buttons, Open session
 buttons and the Progress Pulse scored-session list. Smaller screens scroll the
 single-row card strips horizontally instead of squeezing cards or wrapping them.
+
+## Usability production verification — 4 December 2026
+
+- Deployed application revision `b29682455d1d42f79eb0d8891155792f7d55bd38`
+  at 15:06:13 IST. Backup:
+  `/home/ubuntu/spashtai-backups/admin-report-usability-b2968245-2026-12-04T09-34-31-834Z`.
+- Source, web and database backups succeeded; no pending migrations (76 existing).
+  API online after reload, PID 262248 / restart count 219. Voice agent remained
+  PID 1891190 / restart count 99. Protected configuration hashes unchanged.
+- Live API checks at 15:12 IST independently recomputed Improvement from persisted
+  first/latest shared-skill ratings for every returned learner. All values matched.
+  All 21 distinct scored sessions across 17 learners matched their drill-down
+  lists. Metadata-only response fields and numeric improvement Excel cells passed.
+  Existing best-score, Interview navigation and learner-search checks still pass.
+- Live browser verified View buttons, bordered Open session buttons with an
+  external-link icon, the learner label above its field, all four practice cards
+  sharing one row and all six available skill cards sharing one row. Progress
+  Pulse's session button displays the matching two original sessions.
+- Screenshots: `/private/tmp/spasht-usability-feature-live.jpg` and
+  `/private/tmp/spasht-usability-pulse-live.jpg`.
+- Read-only production checks changed no learner records or configuration. The
+  Excel request creates its normal content-free export audit. At this check the
+  workspace had 387 active members; new registrations are independent of release.
