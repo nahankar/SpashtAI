@@ -53,3 +53,28 @@ postman directory; preserve it. Reuse local OpenAPI and saved database/API tests
   label retention, five-attempt list, exact 8.2 best attempt, existing result URL,
   and Progress Pulse's two sessions / six skill scores / strongest and focus skills.
 - No schema, voice conversation, quota enforcement or agent changes.
+
+## Production release and live verification
+
+- Deployed `6f2cde0387c6b08737c344c49c0628adf5263e34` on 4 December
+  2026 at 10:23:07 IST. API online after reload (PID 175990, restart count 218).
+- Backup: `/home/ubuntu/spashtai-backups/admin-report-navigation-6f2cde03-2026-12-04T04-51-26-084Z`.
+  Source, web and database backups completed. No pending migrations; 76 existing
+  migrations applied. Protected configuration hashes unchanged. Voice agent
+  unchanged (PID 1891190, restart count 99).
+- Public API and independent database audit after release still agree: 383 active
+  members, 46 active learners, 27 Elevate and 27 Interview saved practices,
+  0 Replay/Prepare, 0 Interview evaluation budget units today and 0 reserved slots.
+- Live metadata lists agree with feature counts; best-attempt link matches its
+  existing original result API score. Interview attempt links return no invented
+  overall score. Pulse Excel has separate numeric session and skill-score counts.
+  Learner-only dropdown search returns the intended membership.
+- Real production browser verified both searchable dropdowns; a best-score link
+  opened the matching existing learner's playback page. Pratiksha's row displays
+  2 scored sessions, 11 skill scores, average 8.2, strongest Confidence 10.0 and
+  focus Engagement 5.5. The chart displays the 0–10 scale.
+- Screenshots: `/private/tmp/spasht-admin-session-link-live.jpg` and
+  `/private/tmp/spasht-progress-pulse-details-live.jpg`.
+- Validation scripts and output remain local under `/private/tmp/spasht-admin-nav-*`;
+  production checks changed no learner records, saved reports or configuration.
+  The Excel download produces its normal content-free export audit.
