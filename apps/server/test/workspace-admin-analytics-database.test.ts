@@ -367,7 +367,7 @@ suite('organization admin reports and AI Analytics', () => {
       expect(workbook.getWorksheet('By feature')!.getSheetValues().slice(1)).toEqual([
         [undefined, 'Feature', 'Uses', 'Learners'], ...['elevate', 'interviews', 'replay'].map(feature => [undefined, feature, 1, 1]),
       ])
-      expect(workbook.getWorksheet('By learner')!.getRow(2).getCell(16).value).toBe(3)
+      expect(workbook.getWorksheet('By learner')!.getRow(2).getCell(18).value).toBe(3)
       expect(workbook.getWorksheet('Daily')!.rowCount).toBe(4)
       expect(JSON.stringify(workbook.getWorksheet('Report details')!.getSheetValues())).toContain('Counting rule')
       await admin.session.deleteMany({ where: { id: { in: [deletedElevate.id, deletedInterview.id] } } })
@@ -437,9 +437,9 @@ suite('organization admin reports and AI Analytics', () => {
         expect(exported.status).toBe(200)
         const workbook = new ExcelJS.Workbook(); await workbook.xlsx.load(exported.body)
         expect(workbook.getWorksheet('By learner')!.getSheetValues().slice(1)).toEqual([
-          [undefined, 'Learner', 'Email', 'Role', 'Elevate attempts', 'Elevate best score (/10)', 'Elevate scored attempts', 'Interviews attempts', 'Interviews best score', 'Interviews scored attempts', 'Replay attempts', 'Replay best score (/10)', 'Replay scored attempts', 'Prepare journeys', 'Prepare best score', 'Prepare scored attempts', 'Total uses', 'Last active day'],
+          [undefined, 'Learner', 'Email', 'Role', 'Branch', 'Semester', 'Elevate attempts', 'Elevate best score (/10)', 'Elevate scored attempts', 'Interviews attempts', 'Interviews best score', 'Interviews scored attempts', 'Replay attempts', 'Replay best score (/10)', 'Replay scored attempts', 'Prepare journeys', 'Prepare best score', 'Prepare scored attempts', 'Total uses', 'Last active day'],
           ...expected.map((r: { name: string; email: string; role: string; elevate: number; interviews: number; replay: number; prepare: number; practices: number; lastActiveDay: string | null }) =>
-            [undefined, r.name, r.email, r.role, r.elevate, r.elevate ? 'Not scored' : undefined, 0, r.interviews, 'No overall score', 'N/A', r.replay, r.replay ? 'Not scored' : undefined, 0, r.prepare, 'N/A', 'N/A', r.practices, ...(r.lastActiveDay ? [r.lastActiveDay] : [])]),
+            [undefined, r.name, r.email, r.role, undefined, undefined, r.elevate, r.elevate ? 'Not scored' : undefined, 0, r.interviews, 'No overall score', 'N/A', r.replay, r.replay ? 'Not scored' : undefined, 0, r.prepare, 'N/A', 'N/A', r.practices, ...(r.lastActiveDay ? [r.lastActiveDay] : [])]),
         ])
         expect(JSON.stringify(workbook.model)).not.toContain('SECRET')
       }
@@ -541,13 +541,13 @@ suite('organization admin reports and AI Analytics', () => {
       expect(workbookResponse.status).toBe(200)
       const workbook = new ExcelJS.Workbook(); await workbook.xlsx.load(workbookResponse.body)
       const sheet = workbook.getWorksheet('By learner')!
-      expect(sheet.getRow(2).getCell(4).value).toBe(5)
-      expect(sheet.getRow(2).getCell(5).value).toBe(8.2)
-      expect(sheet.getRow(2).getCell(6).value).toBe(3)
-      expect(sheet.getRow(2).getCell(11).value).toBe(7.8)
-      expect(sheet.getRow(2).getCell(12).value).toBe(3)
-      expect(sheet.getRow(3).getCell(5).value).toBe(0)
-      for (const col of [4, 5, 6, 10, 11, 12]) expect(sheet.getRow(2).getCell(col).type).toBe(ExcelJS.ValueType.Number)
+      expect(sheet.getRow(2).getCell(6).value).toBe(5)
+      expect(sheet.getRow(2).getCell(7).value).toBe(8.2)
+      expect(sheet.getRow(2).getCell(8).value).toBe(3)
+      expect(sheet.getRow(2).getCell(13).value).toBe(7.8)
+      expect(sheet.getRow(2).getCell(14).value).toBe(3)
+      expect(sheet.getRow(3).getCell(7).value).toBe(0)
+      for (const col of [6, 7, 8, 12, 13, 14]) expect(sheet.getRow(2).getCell(col).type).toBe(ExcelJS.ValueType.Number)
       expect(JSON.stringify(workbook.model)).not.toContain('SECRET')
       // Changing the selected speaker invalidates the top score without removing its attempt.
       await admin.replaySession.update({ where: { id: replayIds[0] }, data: { learnerSelection: { ...selection, revision: 'changed' } } })
@@ -573,12 +573,12 @@ suite('organization admin reports and AI Analytics', () => {
   })
 
   it('exports scored learners beyond the 500-row preview and reads all score batches', async () => {
-    const ws = await admin.workspace.create({ data: { kind: 'ORGANIZATION', name: 'Scored export', slug: `${tag}-scored-export`, timeZone: tz } })
+    const ws = await admin.workspace.create({ data: { kind: 'ORGANIZATION', name: 'Scored export', slug: `${tag}-scored-export`, timeZone: tz, enrollmentSettings: { fields: [{id:'branch',label:'Branch',type:'text'}, {id:'semester',label:'Semester',type:'text'}],email:{} } } })
     const userIds = Array.from({ length: 501 }, (_, i) => `${tag}-scored-${String(i).padStart(4, '0')}`)
     try {
       members[`${ws.id}:owner`] = (await admin.workspaceMember.create({ data: { workspaceId: ws.id, userId: users.owner, role: 'OWNER', state: 'ACTIVE', acceptedAt: new Date() } })).id
       await admin.user.createMany({ data: userIds.map(id => ({ id, email: `${id}@example.invalid`, firstName: id, emailVerified: true })) })
-      await admin.workspaceMember.createMany({ data: userIds.map(userId => ({ workspaceId: ws.id, userId, role: 'LEARNER', state: 'ACTIVE', acceptedAt: new Date() })) })
+      await admin.workspaceMember.createMany({ data: userIds.map(userId => ({ workspaceId: ws.id, userId, role: 'LEARNER', state: 'ACTIVE', acceptedAt: new Date(), enrollmentResponses: {branch:'CS',semester:'5'} })) })
       await admin.session.createMany({ data: userIds.map(userId => ({ id: `${userId}-session`, workspaceId: ws.id, workspaceKind: 'ORGANIZATION', userId, module: 'elevate',
         startedAt: at('2026-11-01T11:00:00Z'), endedAt: at('2026-11-01T12:00:00Z') })) })
       await admin.sessionMetrics.createMany({ data: userIds.map((userId, i) => ({ sessionId: `${userId}-session`, skillScores: {
@@ -594,13 +594,50 @@ suite('organization admin reports and AI Analytics', () => {
       const workbook = new ExcelJS.Workbook(); await workbook.xlsx.load(exported.body)
       const sheet = workbook.getWorksheet('By learner')!
       expect(sheet.rowCount).toBe(502)
-      expect(sheet.getRow(502).getCell(5).value).toBe(9.9)
-      expect(sheet.getRow(502).getCell(6).value).toBe(1)
+      expect(sheet.getRow(502).getCell(4).value).toBe('CS')
+      expect(sheet.getRow(502).getCell(5).value).toBe('5')
+      expect(sheet.getRow(502).getCell(7).value).toBe(9.9)
+      expect(sheet.getRow(502).getCell(8).value).toBe(1)
     } finally {
       await admin.workspace.delete({ where: { id: ws.id } })
       await admin.user.deleteMany({ where: { id: { in: userIds } } })
     }
   }, 60000)
+
+  it('exports only tenant-local current Branch and Semester answers in both learner reports', async () => {
+    const ws = await admin.workspace.create({data:{kind:'ORGANIZATION',name:'Export profiles',slug:`${tag}-export-profiles`,timeZone:tz,enrollmentSettings:{fields:[
+      {id:'school_branch',label:'Branch',type:'dropdown',options:['CS','ECE'],filterable:true},
+      {id:'old_semester',label:'Semester',type:'text'},
+      {id:'academic_stage',label:'Current Semister',type:'dropdown',options:['3','5'],filterable:true},
+      {id:'private_note',label:'Private note',type:'text'},
+    ],email:{}}}})
+    try {
+      for(const [who,role,answers] of [
+        ['owner','OWNER',{school_branch:'OWNER-SECRET',academic_stage:'OWNER-SECRET'}],
+        ['learner','LEARNER',{school_branch:'CS',academic_stage:'3',old_semester:'HISTORICAL-SECRET',private_note:'PRIVATE-SECRET'}],
+        ['second','LEARNER',{school_branch:'',academic_stage:null,private_note:'PRIVATE-SECRET'}],
+      ] as const){members[`${ws.id}:${who}`]=(await admin.workspaceMember.create({data:{workspaceId:ws.id,userId:users[who],role,state:'ACTIVE',acceptedAt:new Date(),enrollmentResponses:answers}})).id}
+      await admin.progressPulse.createMany({data:['learner','second'].map((who,i)=>({workspaceId:ws.id,workspaceKind:'ORGANIZATION' as const,userId:users[who],source:'elevate',skill:'clarity',score:8-i,recordedAt:at('2026-11-01T11:00:00Z')}))})
+      const download=async(report:string,extra='')=>{const response=await api.get(`/api/workspaces/current/admin/${report}/export.xlsx?${range}${extra}`).set(token(ws.id,'owner'));return response}
+      const read=async(report:string,extra='')=>{const response=await api.get(`/api/workspaces/current/admin/${report}/export.xlsx?${range}${extra}`).set(token(ws.id,'owner')).buffer(true).parse(binary);expect(response.status).toBe(200);const book=new ExcelJS.Workbook();await book.xlsx.load(response.body);return book}
+      for(const report of ['feature-usage','progress-pulse']){
+        const book=await read(report),sheet=book.getWorksheet('By learner')!;
+        expect([1,2,3,4,5].map(i=>sheet.getRow(1).getCell(i).value)).toEqual([report==='feature-usage'?'Learner':'Name','Email','Role','Branch','Semester'])
+        const learner=sheet.getRows(2,2)!.find(r=>r.getCell(2).value===`${tag}-learner@example.invalid`)!,second=sheet.getRows(2,2)!.find(r=>r.getCell(2).value===`${tag}-second@example.invalid`)!;
+        expect(learner.getCell(4).value).toBe('CS');expect(learner.getCell(5).value).toBe('3')
+        expect(second.getCell(4).value).toBeNull();expect(second.getCell(5).value).toBeNull()
+        expect(sheet.views[0]).toMatchObject({state:'frozen',xSplit:5,ySplit:1})
+        expect(JSON.stringify(book.model)).not.toContain('SECRET')
+        const filtered=(await read(report,'&field=school_branch:CS')).getWorksheet('By learner')!;expect(filtered.rowCount).toBe(2);expect(filtered.getRow(2).getCell(4).value).toBe('CS')
+        if(report==='feature-usage')expect(learner.getCell(6).value).toBe(0);else expect(learner.getCell(6).value).toBe(8)
+        expect((await api.get(`/api/workspaces/current/admin/${report}/export.xlsx?${range}`).set(token(ws.id,'learner'))).status).toBe(403)
+      }
+      await admin.workspaceMember.update({where:{id:members[`${ws.id}:learner`]},data:{enrollmentResponses:{school_branch:'=1+1',academic_stage:'5'}}})
+      const changed=(await read('feature-usage')).getWorksheet('By learner')!;const learner=changed.getRows(2,2)!.find(r=>r.getCell(2).value===`${tag}-learner@example.invalid`)!;
+      expect(learner.getCell(4).value).toBe('=1+1');expect(learner.getCell(4).type).toBe(ExcelJS.ValueType.String);expect(learner.getCell(5).value).toBe('5')
+      expect((await download('feature-usage',`&learner=${members[`${alpha}:learner`]}`)).status).toBe(404)
+    }finally{await admin.workspace.delete({where:{id:ws.id}})}
+  })
 
   it('compares shared skills within a product and opens exactly the filtered Pulse sessions', async () => {
     const ws = await admin.workspace.create({ data: { kind: 'ORGANIZATION', name: 'Pulse progress', slug: `${tag}-progress`, timeZone: tz } })

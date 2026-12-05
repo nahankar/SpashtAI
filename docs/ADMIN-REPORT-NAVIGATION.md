@@ -134,3 +134,26 @@ single-row card strips horizontally instead of squeezing cards or wrapping them.
 - Read-only production checks changed no learner records or configuration. The
   Excel request creates its normal content-free export audit. At this check the
   workspace had 387 active members; new registrations are independent of release.
+
+## Branch and Semester export contract — 5 December 2026
+
+Both Feature usage and Progress Pulse Excel downloads add Branch and Semester
+immediately after Role on By learner. Values come from the exported learner's
+current WorkspaceMember.enrollmentResponses in the same organization, matched to
+configured Branch and current Semester/Semister fields. Empty, unavailable or
+unconfigured answers remain blank. No other enrollment answers are exported.
+Headers, filters and five learner identity columns remain frozen; existing metric
+columns retain their numeric types and score formats. Aggregate sheets, report
+filters, counts and scores remain unchanged. This is an export-only lookup; report
+JSON and AI inputs do not gain personal profile fields. Current profile details
+are used at export time, rather than inferred historical semester values.
+
+Branch/Semester verification: all 25 reporting/database/XLSX cases and 654 server
+regression checks passed (336 optional/database cases skipped in the unconfigured
+suite). Server build passes. Cases cover the two reports, configured opaque field
+IDs, Current Semister precedence over a historical Semester field, unanswered
+values, zero-use learners, current profile changes, formula-like text, privacy,
+filtered exports and enrollment lookup beyond 500 learners. Existing export cap,
+score numeric types and zero-score checks still pass.
+KLSVDIT's configured source labels were confirmed over read-only production access
+as Branch and Current Semister. No enrollment or learner records are modified.
