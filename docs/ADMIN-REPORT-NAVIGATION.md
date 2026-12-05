@@ -157,3 +157,19 @@ filtered exports and enrollment lookup beyond 500 learners. Existing export cap,
 score numeric types and zero-score checks still pass.
 KLSVDIT's configured source labels were confirmed over read-only production access
 as Branch and Current Semister. No enrollment or learner records are modified.
+
+## Branch/Semester production release — 5 December 2026
+
+- Deployed `dcdacf79744a9d28f16f661aeb332a7b60f39f8f` at 21:04:08 IST.
+  Backup: `/home/ubuntu/spashtai-backups/learner-export-enrollment-dcdacf79-2026-12-05T15-32-24-704Z`.
+  Source, web and database backups succeeded. No pending migrations (76 existing).
+- API healthy after reload (PID 808061, restart count 220). Voice agent unchanged
+  (PID 1891190, restart count 99). Protected configuration hashes unchanged.
+- Live public downloads passed independent membership-answer comparisons for all
+  410 Feature usage learner rows and all 18 Progress Pulse learner rows. Every
+  exported learner had both fields populated from the correct saved answers.
+  Both branch-filtered exports, numeric metrics, shifted score formatting and
+  frozen learner details passed. No learner or enrollment records were changed.
+- Initial SSH access timed out; the user restored approved access and deployment
+  then completed through the documented SSH route. No access permissions changed.
+- Local verification log: `/private/tmp/spasht-export-enrollment-production-smoke.log`.
