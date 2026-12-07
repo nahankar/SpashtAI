@@ -30,7 +30,7 @@ export function Interviews() {
   const [params,setParams]=useSearchParams(); const selected=params.get('run')
   const [options,setOptions]=useState<InterviewOptions|null>(null); const [optionsLoaded,setOptionsLoaded]=useState(false)
   const [history,setHistory]=useState<InterviewHistory[]>([]); const [historyTotal,setHistoryTotal]=useState(0); const [detail,setDetail]=useState<InterviewRun|null>(null)
-  const [setup,setSetup]=useState<{track:string[];experienceBand:string[];startingDifficulty:string[];durationMinutes:number|null}>({track:['Automation Testing'],experienceBand:['2-5'],startingDifficulty:[...PRACTICE_DIFFICULTIES],durationMinutes:10})
+  const [setup,setSetup]=useState<{track:string[];experienceBand:string[];startingDifficulty:string[];durationMinutes:number|null}>({track:[],experienceBand:['2-5'],startingDifficulty:[...PRACTICE_DIFFICULTIES],durationMinutes:10})
   const [consent,setConsent]=useState(false)
   // Display preference for this page only; a fresh page starts with the conversation shown.
   const [showConversation,setShowConversation]=useState(true)
@@ -106,11 +106,11 @@ export function Interviews() {
       if (abort.signal.aborted) return
       if (results[0].status==='fulfilled') {
         const result=results[0].value; setOptions(result)
-        const initial=result.coverage.find(c=>c.track==='Automation Testing' && c.difficulty==='Simple') ?? result.coverage[0]
-        // Difficulty starts at All; track and experience from the first available bank coverage; practice time from
+        const initial=result.coverage.find(c=>c.experienceBand==='2-5') ?? result.coverage[0]
+        // Track requires an explicit choice. Difficulty starts at All; experience uses available bank coverage; practice time from
         // the plan the server verified (Ultra: no time limit, Pro: 30 minutes, otherwise 10).
         const planDefault=(result.durations ?? STANDARD_DURATIONS).default
-        if (initial) setSetup(s=>({...s,track:[initial.track],experienceBand:[initial.experienceBand],startingDifficulty:[...PRACTICE_DIFFICULTIES],durationMinutes:planDefault}))
+        if (initial) setSetup(s=>({...s,experienceBand:[initial.experienceBand],startingDifficulty:[...PRACTICE_DIFFICULTIES],durationMinutes:planDefault}))
         else setSetup(s=>({...s,durationMinutes:planDefault}))
       } else setAccessError(results[0].reason instanceof Error ? results[0].reason.message : 'Interview practice is unavailable')
       setAcknowledgment(results[1].status==='fulfilled' ? {status:'ready',value:results[1].value} : {status:'error'})
@@ -152,6 +152,7 @@ export function Interviews() {
   // Keep the shared panel stable when polling returns identical saved speech.
   const conversation=useMemo(()=>JSON.parse(conversationJson) as ChatMessage[],[conversationJson])
   async function start() {
+    if (!setup.track.length) { setError('Select at least one track before starting.'); return }
     if (!recordingReady) return
     setError(''); setMessages([])
     await controller.start({sessionName:'Interview practice',focusArea:'',focusContext:'',boothDemo:false},adapter)
@@ -188,7 +189,7 @@ export function Interviews() {
   const tracks=[...new Set(coverage.map(c=>c.track))].sort()
   const matching=coverage.filter(c=>setup.track.includes(c.track) && setup.experienceBand.includes(c.experienceBand) && setup.startingDifficulty.includes(c.difficulty)).reduce((n,c)=>n+c.count,0)
   // Only states that need attention are shown: loading, missing access, or no matching questions.
-  const setupMessage=!optionsLoaded ? 'Loading practice options…' : !options ? 'Practice becomes available once your pilot access and voice pipeline are enabled.' : matching ? '' : 'No reviewed questions are ready for this selection. Choose another combination or ask an administrator to confirm a pilot set.'
+  const setupMessage=!optionsLoaded ? 'Loading practice options…' : !options ? 'Practice becomes available once your pilot access and voice pipeline are enabled.' : !setup.track.length ? 'Select at least one track before starting.' : matching ? '' : 'No reviewed questions are ready for this selection. Choose another combination or ask an administrator to confirm a pilot set.'
   return <div className="mx-auto max-w-5xl space-y-6">
     <header className="space-y-2"><div className="flex flex-wrap items-center justify-between gap-2"><h1 className="text-3xl font-semibold">Interviews</h1><Button asChild variant="outline" size="sm"><Link to={appPath('/interviews/history')} onClick={guardHistory}>Interview history</Link></Button></div><p className="text-muted-foreground">Practice technical questions aloud, at your own pace.</p></header>
     {accessError && <p role="alert" className="rounded-lg border p-4">{accessError} Your saved interview history is still available below.</p>}
@@ -206,7 +207,7 @@ export function Interviews() {
       {gate==='loading' && <p role="status" className="text-sm text-muted-foreground">Checking your recording notice…</p>}
       {gate==='acknowledge' && acknowledgment.value && <RecordingAcknowledgmentCard value={acknowledgment.value} busy={acknowledging} error={acknowledgeError} onAccept={()=>void acceptRecording()} />}
       {gate==='checkbox' && <label className="flex items-start gap-3 text-sm"><input type="checkbox" className="mt-1" checked={consent} onChange={e=>setConsent(e.target.checked)} /><span>I agree to my answers being recorded and transcribed for review. I will avoid sharing confidential company or personal information.</span></label>}
-      <Button disabled={!recordingReady || !matching || live.isJoining || history.some(h=>!h.endedAt)} onClick={()=>void start()}>{live.isJoining?'Starting…':'Start practice'}</Button>
+      <Button disabled={!setup.track.length || !recordingReady || !matching || live.isJoining || history.some(h=>!h.endedAt)} onClick={()=>void start()}>{live.isJoining?'Starting…':'Start practice'}</Button>
       {history.some(h=>!h.endedAt) && <p className="text-sm text-muted-foreground">Resume or end your unfinished interview below before starting another.</p>}
     </section>}
     {detail && <section className="space-y-4">
