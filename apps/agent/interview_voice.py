@@ -14,6 +14,7 @@ from interview_capture import CaptureUnavailable, InterviewCapture, parse_contro
 from interview_coordinator import InterviewCoordinator, ServerRefused
 from interview_audio import ProviderClock, RecognizerWatch, dev_stt_fault, inject_stt_fault, keep_interview_audio_alive, supervise_recognizer, INTERVIEW_SAMPLE_RATE
 from voice_backends import VoiceBackendConfig, build_interview_session
+from supervised_stt import keep_session_through_provider_errors
 
 logger = logging.getLogger("spashtai-agent.interview_voice")
 
@@ -157,6 +158,7 @@ async def run_interview_voice(ctx, participant, session_id: str, segment_id: str
                     clock = ProviderClock(at)
 
                 recognizer_watch.new_stream()
+                keep_session_through_provider_errors(self)
                 open_stream = lambda frames: Agent.default.stt_node(self, frames, model_settings)
                 if stt_fault:
                     open_stream = inject_stt_fault(open_stream, stt_fault)
