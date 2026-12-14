@@ -4,6 +4,12 @@ import { MemoryRouter } from 'react-router-dom'
 import { Login } from './Login'
 
 vi.mock('@/hooks/useAuth', () => ({ useAuth: () => ({}) }))
+// Rendering has no effects: supply the fetched policy explicitly, rather than
+// asserting ready-state buttons against the initial loading screen.
+vi.mock('@/components/auth/useSignInPolicy', async importOriginal => ({
+  ...await importOriginal<typeof import('@/components/auth/useSignInPolicy')>(),
+  useSignInPolicy: () => ({ loading: false, error: '', methods: { google: true, emailCode: true } }),
+}))
 vi.mock('@/components/auth/GoogleSignInButton', () => ({
   GoogleSignInButton: () => <button>Continue with Google</button>,
 }))

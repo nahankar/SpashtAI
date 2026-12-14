@@ -20,6 +20,34 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "${ROOT}"
 
+# Fail closed BEFORE restoring overlays, installing, migrating, publishing or reloading.
+# Trust is provisioned outside this repository. No SKIP_* setting bypasses it.
+: "${RELEASE_COMMIT:?Deployment blocked: provide the fully tested release commit}"
+: "${RELEASE_REPORT:?Deployment blocked: provide its signed release-pass.json}"
+TRUSTED_RELEASE_KEY=/opt/spashtai-release-gate/public-key.pem
+[[ "${RELEASE_COMMIT}" =~ ^[a-f0-9]{40}$ ]] || { echo "Deployment blocked: full commit required" >&2; exit 1; }
+[[ -r "${TRUSTED_RELEASE_KEY}" && -r "${RELEASE_REPORT}" ]] || { echo "Deployment blocked: missing trusted key or report" >&2; exit 1; }
+if [[ "${SKIP_GIT_PULL:-}" != "1" ]]; then
+  git fetch origin main
+  [[ "$(git rev-parse origin/main)" == "${RELEASE_COMMIT}" ]] || { echo "Deployment blocked: main is not the tested release" >&2; exit 1; }
+else
+  [[ "$(git rev-parse HEAD)" == "${RELEASE_COMMIT}" ]] || { echo "Deployment blocked: checkout is not the tested release" >&2; exit 1; }
+fi
+# Serialize deployment changes; the lock does not change application files.
+exec 9>"${ROOT}/.deploy-release.lock"
+flock -n 9 || { echo "Deployment blocked: another release is in progress" >&2; exit 1; }
+verify_release() {
+  local changed
+  while IFS= read -r changed; do
+    case "${changed}" in
+      ""|infra/livekit/livekit.yaml|infra/livekit/egress.yaml) ;;
+      *) echo "Deployment blocked: untested source change ${changed}" >&2; return 1 ;;
+    esac
+  done < <(git diff --name-only; git diff --cached --name-only; git ls-files --others --exclude-standard)
+  node "${ROOT}/tools/release-regression/verify.mjs" --report "${RELEASE_REPORT}" --key "${TRUSTED_RELEASE_KEY}" --commit "${RELEASE_COMMIT}" --root "${ROOT}"
+}
+verify_release
+
 PROD_FILES=(
   infra/livekit/livekit.yaml
   infra/livekit/egress.yaml
@@ -154,16 +182,19 @@ fi
 backup_overlays
 
 if [[ "${SKIP_GIT_PULL:-}" != "1" ]]; then
-  echo "==> git pull --ff-only origin main"
+  echo "==> git merge --ff-only ${RELEASE_COMMIT}"
   # Match HEAD for overlay files so pull cannot refuse or merge-over production keys.
   local_overlay=""
   for local_overlay in "${PROD_TRACKED_OVERLAYS[@]}"; do
     git checkout -- "${local_overlay}"
   done
-  git pull --ff-only origin main
+  git merge --ff-only "${RELEASE_COMMIT}"
   git log -1 --oneline
   restore_overlays
 fi
+
+[[ "$(git rev-parse HEAD)" == "${RELEASE_COMMIT}" ]] || { echo "Deployment blocked: commit changed" >&2; exit 1; }
+verify_release
 
 echo "==> Python agent venv"
 RESOLVE_PY="${ROOT}/infra/ec2/resolve-python.sh"
@@ -300,6 +331,9 @@ if [[ "${CONFIGURE_WORKSPACE_RUNTIME:-}" == "1" ]]; then
   echo "==> Configure restricted workspace runtime"
   node apps/server/scripts/configure-workspace-runtime.mjs apps/server/.env --migration-env "${ROOT}/.deploy-migration.env" --apply
 fi
+
+[[ "$(git rev-parse HEAD)" == "${RELEASE_COMMIT}" ]] || { echo "Deployment blocked: commit changed" >&2; exit 1; }
+verify_release
 
 echo "==> Sync web dist to /var/www/spashtai"
 # Build files can inherit a restrictive shell umask. Public assets must remain

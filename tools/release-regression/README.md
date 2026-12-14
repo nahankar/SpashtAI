@@ -1,0 +1,74 @@
+# Mandatory production release regression
+
+Every production application release needs a signed pass for its **full commit SHA and Git tree**.
+`infra/ec2/deploy.sh` refuses a missing, invalid, stale (24 hours), wrong-commit or incomplete report
+before installing dependencies, changing configuration, running migrations, publishing files or reloading processes.
+Neither `SKIP_GIT_PULL`, `SKIP_HEALTH_WAIT` nor an invented skip-regression flag bypasses this check.
+
+## Required checks
+
+The fixed policy in `policy.mjs` requires gate self-tests; server build; web typecheck and build;
+the complete server test suite including isolated database tests; web tests; agent tests;
+voice-tool typecheck and tests; and **five real browser/audio scenarios in each of Personal and an
+organization workspace**: confident, manual, hesitant and silence Interview, plus Elevate learner.
+
+Voice scenarios must finish, save their data, appear in history, provide evaluation/analysis,
+and have recordings that actually play and contain the learner's spoken replies. The running web,
+API, agent and tool must all be verified at the exact clean release commit. Preflight alone,
+timeouts, pending checks, skipped required tests, blocked and inconclusive outcomes cannot authorize deployment.
+The runner checks the checkout before and after every stage and again before signing.
+
+Four existing optional server tests for a separately hosted Bedrock fault emulator are excluded from
+the required policy; no other skipped server tests are accepted. Normal evaluation is mandatory in
+the real voice runs. This suite does not certify physical microphones, subjective coaching quality,
+provider uptime in production, or complete end-to-end Replay/Prepare journeys. Existing server/web
+tests cover their supported behavior; expand the fixed policy when adding dedicated browser scenarios.
+
+## Prepare the isolated runner
+
+Use a clean checkout and install locked dependencies with `npm ci` and
+`npm --prefix tools/voice-test-candidate ci`. Install the pinned agent requirements in a private venv,
+and the voice tool's browser and audio prerequisites described in its README.
+
+Copy `config.example.json` to a private location and set paths and credentials there. Do not commit it.
+Use isolated local PostgreSQL databases at the safety-checked URLs in the example; migrate all five
+databases before testing. These databases are disposable fixtures and must never contain production data.
+The voice application needs a **separate** disposable database, local LiveKit, and a web/API/agent stack
+started from this checkout after selecting the release commit. Do not use root development kill scripts
+when other worktrees are active. Provision fictional automatic and manual learners, a ready organization
+workspace, enabled products and question bank; authenticate through the normal login/picker UI.
+The automatic learner must exercise automatic Interview and the manual learner manual controls.
+Keep these accounts, cookies, provider credentials, logs and recordings private.
+
+The signing key is an Ed25519 private key, mode 600, outside the repository. Protect access to the runner
+and signing key: a person who can use that key can attest a release. Production trusts only its public
+counterpart at `/opt/spashtai-release-gate/public-key.pem`, provisioned by an administrator outside Git.
+Never accept a public key supplied by a report or deployment environment variable. Rotate this trust key
+through the administrator when runner access changes.
+
+## Test and deploy one exact commit
+
+1. Commit all source and documentation changes, then start the isolated app from that clean commit.
+2. Run `npm run regression:test -- --config /private/release-runner/config.json` with local browser/network
+   access. Required stages are sequential, bounded and cannot be selected or waived. Raw stage logs remain
+   owner-only in ignored `.release-regression/runs/`; voice evidence is in ignored tool `runs/`.
+3. A failure writes an **unsigned** blocked report and exits nonzero. Diagnose it; do not manufacture a pass.
+   Source changes require a new commit and a complete new run. Successful runs alone write `release-pass.json`.
+4. Push that exact commit to `main`. Copy the signed pass to a private production path (not the web root).
+5. On EC2, run `RELEASE_COMMIT=<full-sha> RELEASE_REPORT=/private/path/release-pass.json bash infra/ec2/deploy.sh`.
+   The script fetches main and refuses if it is newer or different. It fast-forwards only to the attested commit,
+   rechecks the signature and tree after checkout, and rechecks immediately before publication.
+
+Do not use ad hoc build/rsync/PM2 deployment commands as an alternative. Repository scripts cannot prevent
+a privileged administrator from bypassing them; restrict production shell/deployment access accordingly.
+No hosted CI runner or branch protection is implied by this implementation. The canonical deployment gate
+is enforced by the EC2 script; it does not depend on a green GitHub badge or a previous successful release.
+
+For initial installation, update only these release-control/tooling files on the server without building,
+migrating or restarting the application, and provision the public trust key. This activates the guard while
+leaving the currently running application intact. The next application deployment must carry its own pass.
+Older checkouts without this script must not be used to deploy.
+
+`npm run regression:gate-tests` tests the gate without starting voice sessions or touching production.
+`npm run regression:verify -- --report <file> --key <public-key> --commit <full-sha> --root <checkout>`
+is a diagnostic; the deployment script always uses the fixed production trust-key path.

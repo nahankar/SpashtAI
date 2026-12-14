@@ -1,3 +1,5 @@
+> **Production release gate:** all application deployments require the complete regression suite's signed pass for the exact full commit. Follow [the release procedure](../tools/release-regression/README.md). Manual build/rsync/PM2 commands below describe initial infrastructure setup and are not an alternative release path. Do not deploy an application without a pass.
+
 # SpashtAI — EC2 Production (dedicated t3.large)
 
 Single **Ubuntu 26.04 LTS** EC2 instance for SpashtAI beta/production:
@@ -247,7 +249,7 @@ pm2 startup   # run the printed sudo command once
 Or use the helper:
 
 ```bash
-./infra/ec2/deploy.sh
+RELEASE_COMMIT=<full-tested-sha> RELEASE_REPORT=/private/path/release-pass.json bash infra/ec2/deploy.sh
 ```
 
 ---
@@ -347,12 +349,12 @@ From the production checkout (`ubuntu@13.219.136.19`, project root `/opt/spashta
 
 ```bash
 cd /opt/spashtai
-./infra/ec2/deploy.sh
+RELEASE_COMMIT=<full-tested-sha> RELEASE_REPORT=/private/path/release-pass.json bash infra/ec2/deploy.sh
 ```
 
-The script refuses unexpected dirty files (does not `git reset --hard` or `git clean`), checks production env/LiveKit files, fast-forward-pulls `main` while restoring local LiveKit yaml overlays, runs `prisma migrate deploy` only (never `migrate reset` or `db push`), builds with `VITE_API_BASE_URL=https://api.spasht.ai` and `GOOGLE_CLIENT_ID` from `apps/server/.env`, rsyncs web to `/var/www/spashtai` only if `dist/index.html` exists, reloads Nginx/PM2, and waits for `/health`.
+The script refuses unexpected dirty files (does not `git reset --hard` or `git clean`), checks production env/LiveKit files, verifies the signed exact-commit regression pass and fast-forwards only to that tested `main` commit while restoring local LiveKit yaml overlays, runs `prisma migrate deploy` only (never `migrate reset` or `db push`), builds with `VITE_API_BASE_URL=https://api.spasht.ai` and `GOOGLE_CLIENT_ID` from `apps/server/.env`, rsyncs web to `/var/www/spashtai` only if `dist/index.html` exists, reloads Nginx/PM2, and waits for `/health`.
 
-Skip the pull with `SKIP_GIT_PULL=1` if you already pulled. Skip the health wait with `SKIP_HEALTH_WAIT=1`.
+Neither skip switch bypasses the regression gate. Skip the pull with `SKIP_GIT_PULL=1` if you already pulled. Skip the health wait with `SKIP_HEALTH_WAIT=1`.
 
 ---
 

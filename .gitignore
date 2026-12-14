@@ -64,3 +64,9 @@ docs/SECURITY-ISSUES.md
 .deploy-migration.env
 backups/
 infra/ec2/env/postgres.env
+
+# Private regression configuration, credentials and evidence
+.release-regression/
+tools/release-regression/runs/
+
+.deploy-release.lock

@@ -1,0 +1,30 @@
+{
+  "python": "/absolute/release-checkout/apps/agent/.venv312/bin/python",
+  "signingKey": "/private/release-runner/signing-key.pem",
+  "env": {
+    "BANK_TEST_DATABASE_URL": "postgresql://postgres@127.0.0.1:55441/simple_bank",
+    "WORKSPACE_TEST_DATABASE_URL": "postgresql://postgres@127.0.0.1:55443/postgres",
+    "INVITATION_LIMIT_TEST_DATABASE_URL": "postgresql://postgres@127.0.0.1:55443/spasht_invitation_limits_test",
+    "EMAIL_CODE_TEST_DATABASE_URL": "postgresql://postgres@127.0.0.1:55445/postgres",
+    "REVIEW_TEST_DATABASE_URL": "postgresql://postgres@127.0.0.1:55443/spasht_review_access_test",
+    "VTC_STT_BASE_URL": "http://127.0.0.1:8011/v1",
+    "VTC_LLM_BASE_URL": "http://127.0.0.1:11434/v1",
+    "VTC_TTS_PROVIDER": "macos-say"
+  },
+  "voice": {
+    "target": "http://localhost:5173",
+    "api": "http://localhost:4000",
+    "livekit": "ws://localhost:7960",
+    "apiLog": "/private/release-runner/api.log",
+    "agentLog": "/private/release-runner/agent.log",
+    "personal": {
+      "authFile": "/private/release-runner/personal.json",
+      "manualAuthFile": "/private/release-runner/manual-personal.json"
+    },
+    "organization": {
+      "slug": "release-lab",
+      "authFile": "/private/release-runner/organization.json",
+      "manualAuthFile": "/private/release-runner/manual-organization.json"
+    }
+  }
+}
