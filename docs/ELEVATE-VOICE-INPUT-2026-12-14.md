@@ -29,13 +29,52 @@ credentials remain unchanged. The EC2 agent template now omits empty credential
 placeholders and documents instance-role use. No frontend, API contract, speech
 model, noise processing, endpointing or microphone controls changed.
 
+The shared-runtime regression exposed a second, existing Interview problem:
+after three successfully saved answers, Transcribe raised a streaming
+`BadRequestException` signature error. LiveKit 1.5.8 notified AgentSession that
+the provider error was fatal before Interview's existing bounded replay
+supervisor could replace the failed stream. The session closed and the fourth
+answer remained incomplete. Failed evidence is retained at
+`tools/voice-test-candidate/runs/workflow-2026-12-14T07-30-44-836Z/20261214-073049-1cd070/`
+in the separate test-tool checkout.
+
+The release also adapts only the provider-error handoff from unreleased Stage 5
+commit `aac15c8`, in `supervised_stt.py`, invoked only by Interview's already
+supervised recognizer. Its original stream exception still reaches the existing
+supervisor, which replays bounded uncommitted audio and reports persistent
+failure unavailable. Other session/provider fatal-error policy stays unchanged.
+No other Stage 5 code or flags are included.
+
 ## Validation
 
-- 265 agent tests passed, including a regression using the actual installed
-  Smithy environment resolver and preservation of nonblank temporary credentials.
+- 267 agent tests passed, including the actual installed Smithy resolver,
+  preservation of nonblank temporary credentials, and the actual SDK session
+  policy for supervised versus unsupervised provider errors.
 - Isolated local stack: web :5173, API :4000, LiveKit :7960, signal :4011,
   dedicated cloned/migrated database `spashtai_elevate_fix`; one agent worker.
-- Real browser voice scenarios and production deployment: pending.
+- Initial Elevate learner at `baae7af`: passed 15/15 checks; six spoken replies
+  saved (97% content-word recall), recording audio/playback, metrics, history and
+  asynchronous processing complete. Evidence in the original tool checkout:
+  `tools/voice-test-candidate/runs/workflow-2026-12-14T06-57-33-631Z/20261214-065738-67a53d/`.
+- After the Interview handoff fix (`2a2d861`), silence-interview passed 18/18,
+  including a 20-second silent start, saved answers, feedback and recording.
+  Evidence in the separate tool checkout:
+  `tools/voice-test-candidate/runs/workflow-2026-12-14T07-52-49-318Z/20261214-075253-e78c55/`.
+- Test tool `53bec21` explicitly selects Automation Testing / 0–2 years through
+  the UI, matching coverage preflight, instead of assuming a preselected track.
+  Tool typecheck and 76 tests passed; it is on a separate branch and not deployed.
+- Failed/blocked evidence is retained: initial tool lacked explicit selection;
+  a shared test speech service became unavailable; a repeat Elevate conversation
+  exceeded its eight-minute bound (inconclusive). Final runs use dedicated local
+  recognition :8011 and built-in macOS candidate speech, with a bounded
+  twelve-minute allowance for Elevate to complete naturally. Required checks
+  and scenario behavior have not been weakened.
+- Final confident/Elevate repeats and production deployment: pending.
+
+Physical microphones/speakers, room acoustics and subjective coaching quality are
+outside the candidate's coverage. Production voice testing must be explicitly
+authorized separately; local browser speech and the host's standalone AWS probe
+are distinct evidence, neither claimed as a production learner-room test.
 
 ## Separate observations
 
