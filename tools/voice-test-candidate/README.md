@@ -97,6 +97,10 @@ Useful options: `--headed` (watch it; speaker output stays muted unless `--speak
 `--trace-full` (adds screencast and DOM snapshots to the trace — tens of MB per minute because the live audio
 meter redraws constantly), `--browser-channel chrome`.
 
+Interview setup explicitly chooses Automation Testing and 0–2 years through the
+track/experience controls, matching preflight coverage. It does not depend on a
+preselected track; the product now requires learners to make that choice.
+
 **Production**: any `spasht.ai` host is treated as production and refused unless `--allow-production` is given
 (override lists: `VTC_PRODUCTION_HOSTS`, `VTC_NONPRODUCTION_HOSTS`).
 

@@ -145,6 +145,19 @@ export class InterviewAdapter implements ExperienceAdapter {
       return true
     }
     await page.waitForLoadState('networkidle').catch(() => undefined)
+    // Current setup deliberately has no default track. Make the same explicit
+    // selection whose reviewed coverage preflight checks, through the real UI.
+    for (const [label, option] of [['Track', 'Automation Testing'], ['Experience', '0-2 years']]) {
+      const field = page.getByRole('button', { name: label, exact: true })
+      await field.click()
+      const list = page.getByRole('listbox')
+      for (const checkbox of await list.getByRole('checkbox').all()) {
+        if (await checkbox.isChecked()) await checkbox.uncheck()
+      }
+      await list.getByRole('checkbox', { name: option, exact: true }).check()
+      await field.click()
+      evidence.event('browser', 'interview_selection_chosen', { field: label, option })
+    }
     if (await chooseTime()) {
       await page.waitForTimeout(1000)
       await chooseTime()
