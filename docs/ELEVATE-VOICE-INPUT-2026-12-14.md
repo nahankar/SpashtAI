@@ -81,7 +81,21 @@ No other Stage 5 code or flags are included.
   production host's actual Python 3.14 / pinned voice runtime before deployment,
   from an isolated temporary directory. Running services were untouched by that
   check.
-- Production deployment: pending.
+- Production deployed `4bec140e574c9be1d997dcae6aeb236a3e295906` on
+  14 December 2026 at 14:22:19 IST. Backup:
+  `/home/ubuntu/spashtai-backups/elevate-input-4bec140e-20261214T085144Z`.
+  No active learner calls were present at the guarded restart. Voice worker
+  PID 444894 / restart 100 registered at 14:22:25 IST; its child processes
+  444935 and 444936 had no blank AWS credential variables. API PID 808061 /
+  restart 220 remained unchanged and public `/health` returned `status: ok`.
+  Protected environment and LiveKit configuration hashes were unchanged.
+- Post-deployment host smoke: the deployed bootstrap removed deliberately empty
+  credential overrides, resolved the existing instance role and returned the
+  complete fictional diagnostic transcript in 5.89 seconds (exit 0). No learner
+  room or history record was created. The pinned AWS plugin emitted stream
+  cancellation/future warnings during standalone probe cleanup after the final
+  transcript; these are retained in the private smoke log and are not claimed
+  fixed by the credential change.
 
 Physical microphones/speakers, room acoustics and subjective coaching quality are
 outside the candidate's coverage. Production voice testing must be explicitly
