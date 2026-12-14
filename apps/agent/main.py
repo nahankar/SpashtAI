@@ -25,6 +25,12 @@ from dotenv import load_dotenv
 # environment variables at import time (notably analytics.signal_api).
 load_dotenv()
 
+from aws_environment import remove_blank_aws_credentials
+
+# PM2 can inherit blank AWS placeholders even when .env omits them. Smithy's
+# Transcribe resolver would sign with those empty keys instead of the EC2 role.
+remove_blank_aws_credentials()
+
 from livekit import rtc, api
 from livekit.agents import (
     AutoSubscribe,
