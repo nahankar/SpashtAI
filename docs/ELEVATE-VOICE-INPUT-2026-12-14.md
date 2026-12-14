@@ -69,7 +69,19 @@ No other Stage 5 code or flags are included.
   recognition :8011 and built-in macOS candidate speech, with a bounded
   twelve-minute allowance for Elevate to complete naturally. Required checks
   and scenario behavior have not been weakened.
-- Final confident/Elevate repeats and production deployment: pending.
+- Final clean workflow: passed. Confident Interview passed 18/18 (six spoken
+  answers saved); Elevate learner passed 15/15 (nine spoken replies saved,
+  98% content-word recall, saved recording/playback, metrics/history and final
+  processing settled). Natural completion; no timeout or required-check waiver.
+  App source is verified at `3e5b871` (application files identical to `2a2d861`);
+  tool `53bec21`. Evidence in the separate tool checkout:
+  `tools/voice-test-candidate/runs/workflow-2026-12-14T08-29-40-639Z/`
+  (`20261214-082946-51e1ea` and `20261214-083546-382d57`).
+- Seven targeted credential, backend and SDK session-policy tests passed on the
+  production host's actual Python 3.14 / pinned voice runtime before deployment,
+  from an isolated temporary directory. Running services were untouched by that
+  check.
+- Production deployment: pending.
 
 Physical microphones/speakers, room acoustics and subjective coaching quality are
 outside the candidate's coverage. Production voice testing must be explicitly
