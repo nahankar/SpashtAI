@@ -14,7 +14,7 @@ import { memberFeatureDecisions } from './productAccess'
 import { eraseMemberHistory } from './memberDeletion'
 import { establishWorkspace, requireWorkspaceManager, withPlatformWorkspaceAdmin, withWorkspaceActor, type WorkspaceTx } from './context'
 
-export const WORKSPACE_PRIVACY_NOTICE = 'This email is for organization access only after you join. Any previous Personal history is preserved and unavailable here. Use a different email for Personal access.'
+export const WORKSPACE_PRIVACY_NOTICE = 'This email is for organization access while you have an accepted organization membership. Previous Personal history is preserved. Personal access returns when all accepted organization memberships are removed.'
 
 export function presentWorkspace(workspace: Workspace) {
   return { id: workspace.id, slug: workspace.kind === 'PERSONAL' ? 'personal' : workspace.slug,

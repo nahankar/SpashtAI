@@ -493,7 +493,7 @@
       },
       "delete": {
         "summary": "Delete tenant membership, optionally erasing tenant history",
-        "description": "Requires explicit history retain/delete choice. Admins may delete learners; Owners may delete administrators. Self deletion and removal of the last active Owner are refused. Workspace lock serializes membership changes, invitation acceptance and deletion. Old workspace tokens and pending invitation links cannot restore access. Retain keeps organization history; delete erases only this user\u2019s data in this organization, with durable session/media cleanup. Other tenants, Personal history, identity, audit and consent records remain unchanged. The email stays tenant-only.",
+        "description": "Requires explicit history retain/delete choice. Admins may delete learners; Owners may delete administrators. Self deletion and removal of the last active Owner are refused. Workspace lock serializes membership changes, invitation acceptance and deletion. Old workspace tokens and pending invitation links cannot restore access. Retain keeps organization history; delete erases only this user\u2019s data in this organization, with durable session/media cleanup. Other tenants, Personal history, identity, audit and consent records remain unchanged. Personal access returns after the last accepted organization membership is removed; another accepted or suspended organization membership keeps the account organization-only.",
         "security": [
           {
             "workspace": []

@@ -37,7 +37,14 @@ The voice application needs a **separate** disposable database, local LiveKit, a
 started from this checkout after selecting the release commit. Do not use root development kill scripts
 when other worktrees are active. Provision fictional automatic and manual learners, a ready organization
 workspace, enabled products and question bank; authenticate through the normal login/picker UI.
+Use separate Personal and organization accounts: joining an organization restricts Personal access.
 The automatic learner must exercise automatic Interview and the manual learner manual controls.
+Organization manual/automatic mode is currently controlled by the global `interview_conversation` flag.
+The release fixture controller switches that flag between scenarios in an explicitly named isolated
+`spashtai_regression_*` local database with a workspace named `Release regression lab`, then restores it
+in `finally`. It cannot point at production. The candidate itself never changes flags; all five cases
+remain mandatory. Supply `voice.fixtureDatabaseUrl` using the fixture administrator, while the running
+application uses a separate restricted runtime role.
 Keep these accounts, cookies, provider credentials, logs and recordings private.
 
 The signing key is an Ed25519 private key, mode 600, outside the repository. Protect access to the runner

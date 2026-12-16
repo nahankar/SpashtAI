@@ -42,8 +42,8 @@ describe('IST day ranges', () => {
 })
 
 describe.skipIf(!testDb.url)('individual learner reporting (PostgreSQL)', () => {
-  beforeAll(async () => { fx = await createLearnerFixture(prisma) })
-  afterAll(async () => { await fx?.cleanup(); await prisma.$disconnect() })
+  beforeAll(async () => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(FIXTURE_NOW); fx = await createLearnerFixture(prisma) })
+  afterAll(async () => { await fx?.cleanup(); await prisma.$disconnect(); vi.useRealTimers() })
 
   it('finds both same-name learners with distinguishing details, never admins', async () => {
     const found = await searchLearners(`Rao ${fx.nameWord}`)

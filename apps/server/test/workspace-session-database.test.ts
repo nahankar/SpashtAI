@@ -27,6 +27,7 @@ suite('workspace Session aggregate and media isolation', () => {
   const tag = 'ws-' + randomUUID().replaceAll('-', '').slice(0, 12)
   let db: PrismaClient, api: ReturnType<typeof request>, root = ''
   let alpha = '', beta = '', learner = '', otherLearner = '', operator = '', tokenA = '', tokenB = '', tokenOther = '', identity = '', operatorIdentity = ''
+  let personalUser = '', personalIdentity = ''
   let personal = '', sessionA = '', sessionB = '', sessionOther = '', recordingA = '', recordingB = '', segmentA = '', segmentB = ''
   const bearer = (token: string) => ({ Authorization: `Bearer ${token}` })
   const mediaPath = (session: string, recording: string) => `/api/workspaces/current/sessions/${session}/recordings/${recording}/stream`
@@ -40,10 +41,10 @@ suite('workspace Session aggregate and media isolation', () => {
     const app = express(); app.use(express.json()); app.use('/api/workspaces', workspaceRouter); app.use('/api/admin/workspaces', platformWorkspacesRouter); api = request(app)
     root = await mkdtemp(path.join(os.tmpdir(), 'spasht-workspace-recordings-')); process.env.LOCAL_AUDIO_PATH = root
     const makeUser = async (suffix: string, role: 'USER' | 'ADMIN' = 'USER') => (await admin.user.create({ data: { email: `${tag}-${suffix}@example.invalid`, emailVerified: true, role } })).id
-    learner = await makeUser('learner'); otherLearner = await makeUser('other'); operator = await makeUser('platform', 'ADMIN')
-    const users = await admin.user.findMany({ where: { id: { in: [learner, otherLearner, operator] } } })
+    learner = await makeUser('learner'); otherLearner = await makeUser('other'); operator = await makeUser('platform', 'ADMIN'); personalUser = await makeUser('personal')
+    const users = await admin.user.findMany({ where: { id: { in: [learner, otherLearner, operator, personalUser] } } })
     const jwt = (id: string) => { const u = users.find(u => u.id === id)!; return signToken({ userId: u.id, email: u.email, role: u.role }) }
-    identity = jwt(learner); operatorIdentity = jwt(operator)
+    identity = jwt(learner); operatorIdentity = jwt(operator); personalIdentity = jwt(personalUser)
     for (const suffix of ['alpha', 'beta']) {
       const created = await api.post('/api/admin/workspaces').set(bearer(jwt(operator))).send({ name: suffix, slug: `${tag}-${suffix}`, ownerEmail: users.find(u => u.id === learner)!.email })
       expect(created.status, JSON.stringify(created.body)).toBe(200)
@@ -56,7 +57,7 @@ suite('workspace Session aggregate and media isolation', () => {
     await admin.workspaceMember.create({ data: { workspaceId: alpha, userId: otherLearner, role: 'LEARNER', state: 'ACTIVE', acceptedAt: new Date() } })
     tokenOther = (await api.post(`/api/workspaces/entry/${tag}-alpha`).set(bearer(jwt(otherLearner)))).body.accessToken
     // Only fixture provisioning creates organization sessions in this checkpoint.
-    personal = (await admin.session.create({ data: { userId: learner, module: 'elevate', sessionName: `${tag}-personal` } })).id
+    personal = (await admin.session.create({ data: { userId: personalUser, module: 'elevate', sessionName: `${tag}-personal` } })).id
     sessionA = (await admin.session.create({ data: { workspaceId: alpha, userId: learner, module: 'elevate', sessionName: `${tag}-alpha` } })).id
     sessionB = (await admin.session.create({ data: { workspaceId: beta, userId: learner, module: 'elevate', sessionName: `${tag}-beta` } })).id
     sessionOther = (await admin.session.create({ data: { workspaceId: alpha, userId: otherLearner, module: 'elevate', sessionName: `${tag}-other` } })).id
@@ -78,7 +79,7 @@ suite('workspace Session aggregate and media isolation', () => {
   }, 30000)
   afterAll(async () => {
     await admin.workspace.deleteMany({ where: { id: { in: [alpha, beta] } } })
-    await admin.user.deleteMany({ where: { id: { in: [learner, otherLearner, operator] } } })
+    await admin.user.deleteMany({ where: { id: { in: [learner, otherLearner, operator, personalUser] } } })
     if (root) await rm(root, { recursive: true, force: true })
     await db?.$disconnect(); await admin.$disconnect()
     for (const [key, value] of Object.entries({ DATABASE_URL: env.database, LOCAL_AUDIO_PATH: env.audio, WORKSPACES_ENABLED: env.enabled, WORKSPACE_SESSION_ARCHIVE_ENABLED: env.archive })) {
@@ -86,14 +87,14 @@ suite('workspace Session aggregate and media isolation', () => {
     }
   })
   it('keeps legacy ORM, raw SQL, child reads and worker scans Personal-only', async () => {
-    expect((await db.session.findMany({ where: { userId: learner } })).map(s => s.id)).toEqual([personal])
-    const raw = await db.$queryRaw<Array<{ id: string }>>`SELECT id FROM "Session" WHERE "userId"=${learner}`
+    expect((await db.session.findMany({ where: { userId: personalUser } })).map(s => s.id)).toEqual([personal])
+    const raw = await db.$queryRaw<Array<{ id: string }>>`SELECT id FROM "Session" WHERE "userId"=${personalUser}`
     expect(raw.map(s => s.id)).toEqual([personal])
     expect(await db.session.findUnique({ where: { id: sessionA } })).toBeNull()
     expect(await db.sessionTranscript.findUnique({ where: { sessionId: sessionA } })).toBeNull()
     expect(await db.sessionRecording.findUnique({ where: { id: recordingA } })).toBeNull()
     expect(await db.sessionSegment.findUnique({ where: { id: segmentA } })).toBeNull()
-    expect((await db.session.findMany({ where: { endedAt: null, userId: learner } })).map(s => s.id)).toEqual([personal])
+    expect((await db.session.findMany({ where: { endedAt: null, userId: personalUser } })).map(s => s.id)).toEqual([personal])
   })
   it('enforces parent ownership for scoped raw queries and child writes', async () => {
     const { withWorkspaceAccess } = await import('../src/workspaces/context')
@@ -208,11 +209,11 @@ suite('workspace Session aggregate and media isolation', () => {
       client.send(JSON.stringify({ type: 'subscribe', sessionId: personal }))
       expect(JSON.parse(String((await received)[0])).type).toBe('subscription_error')
       received = once(client, 'message')
-      client.send(JSON.stringify({ type: 'subscribe', sessionId: personal, accessToken: identity }))
+      client.send(JSON.stringify({ type: 'subscribe', sessionId: personal, accessToken: personalIdentity }))
       expect(JSON.parse(String((await received)[0])).type).toBe('subscribed')
       const app = express(); app.use(express.json()); app.post('/sessions/:sessionId/messages', requireAuth, addConversationMessage)
       received = once(client, 'message')
-      const saved = await request(app).post(`/sessions/${personal}/messages`).set(bearer(identity)).send({ role: 'user', content: 'authorized live answer' })
+      const saved = await request(app).post(`/sessions/${personal}/messages`).set(bearer(personalIdentity)).send({ role: 'user', content: 'authorized live answer' })
       expect(saved.status).toBe(201)
       const update = JSON.parse(String((await received)[0]))
       expect(update).toMatchObject({ type: 'conversation_update', sessionId: personal, message: { content: 'authorized live answer' } })
@@ -230,13 +231,13 @@ suite('workspace Session aggregate and media isolation', () => {
     const body = { role: 'user', content: 'foreign injection attempt' }
     expect((await request(app).post(`/sessions/${personal}/messages`).set(bearer(operatorIdentity)).send(body)).status).toBe(403)
     expect((await request(app).post(`/sessions/${personal}/state`).set(bearer(operatorIdentity)).send({ state: 'ended' })).status).toBe(403)
-    expect((await request(app).get(`/conversations/search?userId=${operator}`).set(bearer(identity))).status).toBe(403)
-    expect((await request(app).get('/conversations/search?limit=100000').set(bearer(identity))).status).toBe(400)
-    const own = await request(app).get('/conversations/search').set(bearer(identity))
+    expect((await request(app).get(`/conversations/search?userId=${operator}`).set(bearer(personalIdentity))).status).toBe(403)
+    expect((await request(app).get('/conversations/search?limit=100000').set(bearer(personalIdentity))).status).toBe(400)
+    const own = await request(app).get('/conversations/search').set(bearer(personalIdentity))
     expect(own.status).toBe(200); expect(own.body.conversations.every((s: {sessionId: string}) => s.sessionId === personal)).toBe(true)
-    await admin.user.update({ where: { id: learner }, data: { hideTranscriptText: true } })
-    expect((await request(app).get('/conversations/search').set(bearer(identity))).body.conversations).toEqual([])
-    await admin.user.update({ where: { id: learner }, data: { hideTranscriptText: false } })
+    await admin.user.update({ where: { id: personalUser }, data: { hideTranscriptText: true } })
+    expect((await request(app).get('/conversations/search').set(bearer(personalIdentity))).body.conversations).toEqual([])
+    await admin.user.update({ where: { id: personalUser }, data: { hideTranscriptText: false } })
     expect((await request(app).post(`/internal/sessions/${personal}/messages`).set('x-internal-agent-token','dev-internal-agent-token').send({ role: 'assistant', content: 'authorized agent response' })).status).toBe(201)
   })
   it('authenticates Personal subscriptions and rechecks discard before sending content', async () => {
@@ -244,8 +245,8 @@ suite('workspace Session aggregate and media isolation', () => {
     const client = { readyState: 1, send: (message: unknown) => { sent.push(String(message)) } }
     expect(await registry.subscribe(client, personal, '')).toBe(false)
     expect(await registry.subscribe(client, personal, tokenA)).toBe(false)
-    expect(await registry.subscribe(client, sessionA, identity)).toBe(false)
-    expect(await registry.subscribe(client, personal, identity, db)).toBe(true)
+    expect(await registry.subscribe(client, sessionA, personalIdentity)).toBe(false)
+    expect(await registry.subscribe(client, personal, personalIdentity, db)).toBe(true)
     await registry.publish([client], personal, { message: { content: 'personal-event' } }, db)
     expect(sent.some(message => message.includes('personal-event'))).toBe(true)
     sent.length = 0

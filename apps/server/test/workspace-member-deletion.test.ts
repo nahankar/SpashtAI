@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { PrismaClient } from '@prisma/client'
 import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import express from 'express'
 import request from 'supertest'
 import { prepareWorkspaceTestRole } from './workspace-test-role'
@@ -18,6 +19,8 @@ import { signWorkspaceToken } from '../src/lib/jwt'
 import { workspaceRouter } from '../src/workspaces/routes'
 import { withWorkspaceAccess } from '../src/workspaces/context'
 import { transcriptionInputUri } from '../src/lib/aws-transcribe'
+import { assertAccountSignIn } from '../src/lib/signInPolicy'
+import { listMyWorkspaces } from '../src/workspaces/service'
 const admin = new PrismaClient({ datasourceUrl: config.url })
 const tag = `delete_${randomUUID().replaceAll('-', '')}`
 let seq = 0
@@ -60,6 +63,78 @@ describe.skipIf(!config.url)('tenant membership deletion (restricted PostgreSQL 
     const reenrolled = await admin.workspaceMember.create({ data: { workspaceId: f.workspace.id, userId: f.learner.id, role: 'LEARNER', state: 'ACTIVE', acceptedAt: new Date() } })
     expect(reenrolled.id).not.toBe(f.l.id)
     expect((await request(app).get('/api/workspaces/current').set('Authorization', `Bearer ${f.learnerToken}`)).status).toBe(403)
+  })
+  it('restores Personal and main-site Google sign-in after the last accepted organization is removed', async () => {
+    const f = await fixture()
+    await admin.platformSettings.upsert({ where: { id: 'default' }, create: { id: 'default', googleSignInEnabled: true, emailCodeSignInEnabled: false }, update: { googleSignInEnabled: true, emailCodeSignInEnabled: false } })
+    const personal = await admin.session.create({ data: { userId: f.learner.id, module: 'elevate' } })
+    const tenant = await admin.session.create({ data: { userId: f.learner.id, workspaceId: f.workspace.id, workspaceKind: 'ORGANIZATION', module: 'elevate' } })
+    await admin.workspaceMember.delete({ where: { id: f.b.id } })
+    expect((await admin.user.findUniqueOrThrow({ where: { id: f.learner.id } })).tenantOnly).toBe(true)
+    expect((await remove(f.managerToken, f.l.id)).status).toBe(200)
+    expect((await admin.user.findUniqueOrThrow({ where: { id: f.learner.id } })).tenantOnly).toBe(false)
+    await expect(assertAccountSignIn(f.learner.email, 'google')).resolves.toBeUndefined()
+    await expect(assertAccountSignIn(f.learner.email, 'emailCode')).rejects.toMatchObject({ code: 'SIGN_IN_METHOD_DISABLED' })
+    expect((await listMyWorkspaces(f.learner.id)).some(w => w.kind === 'PERSONAL')).toBe(true)
+    expect((await request(app).get('/api/workspaces/current').set('Authorization', `Bearer ${f.learnerToken}`)).status).toBe(403)
+    for (const session of [personal, tenant]) expect(await admin.session.findUnique({ where: { id: session.id } })).toEqual(session)
+    expect(await admin.userActivity.count({ where: { userId: f.learner.id, action: 'personal_access_restored_after_membership_removal' } })).toBe(1)
+  })
+  it('keeps restrictions for another suspended organization and restricts Personal again on re-enrollment', async () => {
+    const f = await fixture()
+    await admin.workspaceMember.update({ where: { id: f.b.id }, data: { state: 'SUSPENDED' } })
+    expect((await remove(f.managerToken, f.l.id, 'delete')).status).toBe(200)
+    expect((await admin.user.findUniqueOrThrow({ where: { id: f.learner.id } })).tenantOnly).toBe(true)
+    await expect(assertAccountSignIn(f.learner.email, 'google')).rejects.toMatchObject({ code: 'ORGANIZATION_ACCESS_UNAVAILABLE' })
+    await admin.workspaceMember.delete({ where: { id: f.b.id } })
+    expect((await admin.user.findUniqueOrThrow({ where: { id: f.learner.id } })).tenantOnly).toBe(false)
+    await admin.workspaceMember.create({ data: { workspaceId: f.workspace.id, userId: f.learner.id, role: 'LEARNER', state: 'ACTIVE', acceptedAt: new Date() } })
+    expect((await admin.user.findUniqueOrThrow({ where: { id: f.learner.id } })).tenantOnly).toBe(true)
+  })
+  it('does not treat an unaccepted invitation as an accepted organization membership', async () => {
+    const f = await fixture()
+    await admin.workspaceMember.delete({ where: { id: f.b.id } })
+    await admin.workspaceMember.create({ data: { workspaceId: f.beta.id, userId: f.learner.id, role: 'LEARNER', state: 'INVITED' } })
+    expect((await remove(f.managerToken, f.l.id)).status).toBe(200)
+    expect((await admin.user.findUniqueOrThrow({ where: { id: f.learner.id } })).tenantOnly).toBe(false)
+  })
+  it('restores Personal when two managers concurrently remove the final two memberships', async () => {
+    const f = await fixture()
+    const betaOwner = await admin.workspaceMember.create({ data: { workspaceId: f.beta.id, userId: f.owner.id, role: 'OWNER', state: 'ACTIVE', acceptedAt: new Date() } })
+    const betaOwnerToken = signWorkspaceToken({ userId: f.owner.id, membershipId: betaOwner.id, workspaceId: f.beta.id })
+    const results = await Promise.all([remove(f.managerToken, f.l.id), remove(betaOwnerToken, f.b.id)])
+    expect(results.map(r => r.status)).toEqual([200, 200])
+    expect((await admin.user.findUniqueOrThrow({ where: { id: f.learner.id } })).tenantOnly).toBe(false)
+    expect(await admin.userActivity.count({ where: { userId: f.learner.id, action: 'personal_access_restored_after_membership_removal' } })).toBe(1)
+  })
+  it('restores Personal on organization deletion while leaving other organization memberships restricted', async () => {
+    const f = await fixture()
+    await admin.workspace.delete({ where: { id: f.workspace.id } })
+    expect((await admin.user.findUniqueOrThrow({ where: { id: f.learner.id } })).tenantOnly).toBe(true)
+    await admin.workspace.delete({ where: { id: f.beta.id } })
+    expect((await admin.user.findUniqueOrThrow({ where: { id: f.learner.id } })).tenantOnly).toBe(false)
+  })
+  it('keeps organization-only access when accepting another organization races final removal', async () => {
+    const f = await fixture()
+    await admin.workspaceMember.delete({ where: { id: f.b.id } })
+    const [removed] = await Promise.all([
+      remove(f.managerToken, f.l.id),
+      admin.workspaceMember.create({ data: { workspaceId: f.beta.id, userId: f.learner.id, role: 'LEARNER', state: 'ACTIVE', acceptedAt: new Date() } }),
+    ])
+    expect(removed.status).toBe(200)
+    expect((await admin.user.findUniqueOrThrow({ where: { id: f.learner.id } })).tenantOnly).toBe(true)
+    expect(await admin.workspaceMember.count({ where: { userId: f.learner.id, acceptedAt: { not: null } } })).toBe(1)
+  })
+  it('repairs existing orphaned identities without changing current organization access or retained history', async () => {
+    const f = await fixture()
+    const orphan = await admin.user.create({ data: { email: `${tag}_orphan@example.invalid`, tenantOnly: true } })
+    const history = await admin.session.create({ data: { userId: orphan.id, module: 'elevate' } })
+    const sql = readFileSync(new URL('../prisma/migrations/20261216090000_restore_personal_after_membership_removal/migration.sql', import.meta.url), 'utf8')
+    await admin.$executeRawUnsafe(sql.slice(sql.indexOf('WITH restored AS (')))
+    expect((await admin.user.findUniqueOrThrow({ where: { id: orphan.id } })).tenantOnly).toBe(false)
+    expect((await admin.user.findUniqueOrThrow({ where: { id: f.learner.id } })).tenantOnly).toBe(true)
+    expect(await admin.session.findUnique({ where: { id: history.id } })).toEqual(history)
+    expect(await admin.userActivity.findFirst({ where: { userId: orphan.id, action: 'personal_access_restored_after_membership_removal' } })).toMatchObject({ metadata: { reason: 'orphaned_organization_only_account_repair' } })
   })
   it('erases only target tenant history, including suspended members, and commits durable media cleanup', async () => {
     const f = await fixture()

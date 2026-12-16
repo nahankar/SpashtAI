@@ -172,7 +172,7 @@ describe.skipIf(!testDb.url)('learner invitations (PostgreSQL)', () => {
     const other = await accept(token, google(addr('someone-else')))
     expect(other.status).toBe(403)
     expect(other.body.error).toBe('wrong_account')
-    expect(other.body.message).toMatch(/Switch Google account/)
+    expect(other.body.message).toContain(email)
     expect(other.body.token).toBeUndefined()
     const unverified = await accept(token, google(email, { verified: false }))
     expect(unverified.status).toBe(403)
