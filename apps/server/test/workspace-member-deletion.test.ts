@@ -130,11 +130,23 @@ describe.skipIf(!config.url)('tenant membership deletion (restricted PostgreSQL 
     const orphan = await admin.user.create({ data: { email: `${tag}_orphan@example.invalid`, tenantOnly: true } })
     const history = await admin.session.create({ data: { userId: orphan.id, module: 'elevate' } })
     const sql = readFileSync(new URL('../prisma/migrations/20261216090000_restore_personal_after_membership_removal/migration.sql', import.meta.url), 'utf8')
-    await admin.$executeRawUnsafe(sql.slice(sql.indexOf('WITH restored AS (')))
+    await admin.$executeRawUnsafe(sql.slice(sql.indexOf('WITH restored AS ('), sql.lastIndexOf('COMMIT;')))
     expect((await admin.user.findUniqueOrThrow({ where: { id: orphan.id } })).tenantOnly).toBe(false)
     expect((await admin.user.findUniqueOrThrow({ where: { id: f.learner.id } })).tenantOnly).toBe(true)
     expect(await admin.session.findUnique({ where: { id: history.id } })).toEqual(history)
     expect(await admin.userActivity.findFirst({ where: { userId: orphan.id, action: 'personal_access_restored_after_membership_removal' } })).toMatchObject({ metadata: { reason: 'orphaned_organization_only_account_repair' } })
+  })
+  it('rolls back removal if the recovery function cannot inspect memberships under RLS', async () => {
+    const f = await fixture()
+    await admin.workspaceMember.delete({ where: { id: f.b.id } })
+    await admin.$executeRawUnsafe('ALTER FUNCTION public.mark_accepted_member_tenant_only() OWNER TO tenancy_test_app')
+    try {
+      expect((await remove(f.managerToken, f.l.id)).status).toBe(500)
+      expect(await admin.workspaceMember.findUnique({ where: { id: f.l.id } })).not.toBeNull()
+      expect((await admin.user.findUniqueOrThrow({ where: { id: f.learner.id } })).tenantOnly).toBe(true)
+    } finally {
+      await admin.$executeRawUnsafe('ALTER FUNCTION public.mark_accepted_member_tenant_only() OWNER TO postgres')
+    }
   })
   it('erases only target tenant history, including suspended members, and commits durable media cleanup', async () => {
     const f = await fixture()

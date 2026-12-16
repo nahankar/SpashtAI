@@ -1,7 +1,10 @@
+BEGIN;
+SET LOCAL row_security = off;
+
 -- Membership changes for an identity serialize across organizations. The
 -- trigger's fixed queries must see memberships hidden from a tenant's RLS role.
 CREATE FUNCTION public.lock_membership_identity_access() RETURNS trigger
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public SET row_security = off AS $$
 BEGIN
   IF TG_OP = 'DELETE' THEN
     PERFORM id FROM public."User" WHERE id = OLD."userId" FOR NO KEY UPDATE;
@@ -19,7 +22,7 @@ FOR EACH ROW EXECUTE FUNCTION public.lock_membership_identity_access();
 -- Joining an organization still restricts Personal access. Removing the last
 -- accepted membership restores it; suspension alone never restores access.
 CREATE OR REPLACE FUNCTION public.mark_accepted_member_tenant_only() RETURNS trigger
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public SET row_security = off AS $$
 DECLARE restored_user text;
 BEGIN
   IF TG_OP = 'DELETE' THEN
@@ -62,3 +65,5 @@ INSERT INTO public."UserActivity" (id, "userId", action, metadata)
 SELECT 'personal-recovery-' || gen_random_uuid()::text, id,
   'personal_access_restored_after_membership_removal',
   jsonb_build_object('reason', 'orphaned_organization_only_account_repair') FROM restored;
+
+COMMIT;
