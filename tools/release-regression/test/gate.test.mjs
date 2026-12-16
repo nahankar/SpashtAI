@@ -80,6 +80,7 @@ test('accepts complete real-voice report schema including advisory completion ch
 for(const [name,change] of [
  ['wrong application revision',r=>r.application[0].commit=tree],['unverified agent',r=>r.application[2].status='unknown'],
  ['dirty tool',r=>r.tool.dirty=true],['wrong workspace',r=>r.workspace='different'],
+ ['abbreviated tool revision',r=>r.tool.commit=commit.slice(0,7)],
  ['missing mic evidence',r=>r.checks=r.checks.filter(c=>c.name!=='candidate_speech_on_app_mic_track')],
  ['pending analysis',r=>r.checks.find(c=>c.name==='analysis_available').status='pending'],
  ['duplicate check',r=>r.checks.push(r.checks[0])],['wrong source checkout',r=>r.application[0].sourceDir=root],

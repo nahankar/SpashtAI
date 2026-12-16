@@ -21,15 +21,16 @@ import { classify, LIMITATIONS, renderMarkdown, stats, type FailureSource, type 
 import { redactTraceArchive } from './report/trace.js'
 import { safeUrl } from './redact.js'
 import { inspectStack, type ComponentProvenance } from './provenance.js'
+import { isCancelledRead } from './browser/requestFailure.js'
 
 const TOOL_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version as string
 
-function gitInfo(): { commit: string; dirty: boolean } {
+export function gitInfo(cwd = process.cwd()): { commit: string; dirty: boolean } {
   try {
-    const commit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim()
-    const dirty = execFileSync('git', ['status', '--porcelain', '--', '.'], { encoding: 'utf8' }).trim().length > 0
+    const commit = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8', cwd }).trim()
+    const dirty = execFileSync('git', ['status', '--porcelain', '--', '.'], { encoding: 'utf8', cwd }).trim().length > 0
     return { commit, dirty }
-  } catch { return { commit: 'unknown', dirty: false } }
+  } catch { return { commit: 'unknown', dirty: true } }
 }
 
 export function createAdapter(experience: RunConfig['experience'], scenario?: string): ExperienceAdapter {
@@ -148,7 +149,13 @@ export async function runSession(cfg: RunConfig): Promise<RunReport> {
     page.on('console', msg => { if (msg.type() === 'error') errors.push(evidence.sanitize(`console: ${msg.text()}`)) })
     page.on('pageerror', err => errors.push(evidence.sanitize(`pageerror: ${err.message}`)))
     // Media elements routinely abort range requests while seeking; those are not errors.
-    page.on('requestfailed', req => { if (!/livekit|rtc/.test(req.url()) && !(req.failure()?.errorText === 'net::ERR_ABORTED' && /\/recording\/stream/.test(req.url()))) errors.push(evidence.sanitize(`requestfailed: ${req.method()} ${safeUrl(req.url())} ${req.failure()?.errorText ?? ''}`)) })
+    page.on('requestfailed', req => {
+      if (/livekit|rtc/.test(req.url())) return
+      const failure = req.failure()?.errorText ?? ''
+      if (isCancelledRead(req.method(), failure)) {
+        evidence.event('browser', 'read_request_cancelled', { method: req.method(), url: safeUrl(req.url()), failure })
+      } else errors.push(evidence.sanitize(`requestfailed: ${req.method()} ${safeUrl(req.url())} ${failure}`))
+    })
     page.on('response', res => { if (res.status() >= 500) errors.push(evidence.sanitize(`HTTP ${res.status()} ${res.request().method()} ${safeUrl(res.url())}`)) })
     let shot = 0
     const ctx: AdapterContext = {
