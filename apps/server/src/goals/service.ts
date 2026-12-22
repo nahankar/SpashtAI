@@ -290,9 +290,12 @@ export async function goalDetail(tx: Tx, workspaceId: string, goalId: string, pa
     FROM public.goal_assignment_summary(${goalId}) s JOIN "User" u ON u.id = s."userId"
     ORDER BY s.status = 'completed' DESC, s."completedAt" NULLS LAST, u.email
     LIMIT ${page.limit} OFFSET ${page.offset}`
-  const removed = await tx.goalAssignment.count({ where: { goalId, removedAt: { not: null } } })
+  const removedRows = await tx.$queryRaw<Array<{ assignmentId: string; userId: string; email: string; firstName: string | null; lastName: string | null; removedAt: Date }>>`
+    SELECT a.id AS "assignmentId", a."userId", u.email, u."firstName", u."lastName", a."removedAt"
+    FROM "GoalAssignment" a JOIN "User" u ON u.id = a."userId" WHERE a."goalId" = ${goalId} AND a."removedAt" IS NOT NULL ORDER BY a."removedAt" DESC LIMIT 200`
   const [summary] = await listAdminGoals(tx, workspaceId).then(list => list.filter(row => row.id === goalId))
-  return { goal: { ...summary, audience: goal.audience, criteriaVersion: goal.criteriaVersion }, removed,
+  return { goal: { ...summary, audience: goal.audience, criteriaVersion: goal.criteriaVersion }, removed: removedRows.length,
+    removedLearners: removedRows.map(({ firstName, lastName, ...rest }) => ({ ...rest, name: [firstName, lastName].filter(Boolean).join(' ') })),
     rows: rows.map(({ firstName, lastName, effectiveDueDate, ...rest }) => ({ ...rest, name: [firstName, lastName].filter(Boolean).join(' '), effectiveDueDate: day(effectiveDueDate) })) }
 }
 export async function countedSessions(tx: Tx, workspaceId: string, goalId: string, assignmentId: string) {

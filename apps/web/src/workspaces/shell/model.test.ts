@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Feature } from '../client'
-import { canManage, filterQuery, planSummary, unavailableReason, workspaceNav } from './model'
+import { adminNavGroups, canManage, filterQuery, goalsOffered, planSummary, unavailableReason, workspaceNav } from './model'
 
 const feature = (name: string, change: Partial<Feature> = {}): Feature => ({ feature: name, entitled: true, enabled: true, memberDefault: true, allowed: true, ready: true, ...change })
 
@@ -46,5 +46,21 @@ describe('analytics filters', () => {
     const plan = { version: 1 as const, title: 'T', report: 'learner_activity' as const, days: 14, product: 'elevate', skill: null, explanation: 'E', learnerMemberId: 'm-9' }
     expect(planSummary(plan)).toBe('Learner activity · last 14 days · Elevate · one learner')
     expect(planSummary(plan, 'Asha')).toBe('Learner activity · last 14 days · Elevate · Asha')
+  })
+})
+
+describe('goals administration navigation', () => {
+  it('appears only when the workspace is entitled, has Goals on, and the platform marks it ready', () => {
+    expect(goalsOffered([])).toBe(false)
+    expect(goalsOffered([feature('goals', { entitled: false })])).toBe(false)
+    expect(goalsOffered([feature('goals', { enabled: false })])).toBe(false)
+    expect(goalsOffered([feature('goals', { ready: false })])).toBe(false)
+    expect(goalsOffered([feature('goals')])).toBe(true)
+    expect(adminNavGroups([]).flatMap(g => g.links).some(l => l.to === 'admin/goals')).toBe(false)
+    expect(adminNavGroups([feature('goals')]).flatMap(g => g.links).map(l => l.to)).toContain('admin/goals')
+  })
+  it('never gives learners the Goals administration link', () => {
+    expect(workspaceNav('LEARNER', [feature('goals')]).admin).toEqual([])
+    expect(workspaceNav('ADMIN', [feature('goals')]).admin.map(i => i.label)).toContain('Goals')
   })
 })

@@ -3,7 +3,7 @@ import { ApiError } from '@/lib/api-client'
 import type { GoalCard } from '@/lib/goals-api'
 import { criteriaSummary, daysLeft, dueText, REASON_TEXT, thresholdText } from '@/lib/goalStatus'
 import { classifyGoalsError, identityKey, isCurrent, visibleState, type Held } from './goalsIdentity'
-import { validateCriteria } from './GoalForm'
+import { validateCriteria } from './goalCriteria'
 
 const goal = (over: Partial<GoalCard> = {}): GoalCard => ({
   assignmentId: 'a1', goalId: 'g1', source: 'admin', title: 'Clear speaking', description: null, focusArea: 'clarity', targetSessions: 5, minMinutes: 5,

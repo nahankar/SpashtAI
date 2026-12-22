@@ -4,7 +4,7 @@ import { UserDropdown } from '@/components/layout/UserDropdown'
 import { useAuth } from '@/hooks/useAuth'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { Link, Navigate, NavLink, Outlet, Route, Routes, useLocation } from 'react-router-dom'
-import { Activity, ArrowLeftRight, BarChart3, BrainCircuit, LayoutDashboard, Loader2, MailPlus, Menu, X, MessageSquareText, Settings2, ShieldCheck, Users } from 'lucide-react'
+import { Activity, ArrowLeftRight, BarChart3, BrainCircuit, Target, LayoutDashboard, Loader2, MailPlus, Menu, X, MessageSquareText, Settings2, ShieldCheck, Users } from 'lucide-react'
 import { AdminSideNav } from '@/components/admin/AdminSideNav'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -28,8 +28,9 @@ import { WorkspaceDashboard, WorkspaceFeatureUsage, WorkspaceFeedback, Workspace
 import { WorkspaceAIAnalytics } from '../admin/AIAnalyticsPage'
 import { WorkspaceSettings } from '../admin/SettingsPage'
 import { WorkspaceUsers } from '../admin/UsersPage'
+import { WorkspaceGoalDetail, WorkspaceGoals } from '../admin/goals/GoalsAdmin'
 import { useWorkspaceShell, WorkspaceShellContext, type WorkspaceShellValue } from './context'
-import { ADMIN_NAV_GROUPS, allowedFeatures, isManager, unavailableReason, workspaceNav, type WorkspaceProductFeature } from './model'
+import { adminNavGroups, allowedFeatures, isManager, unavailableReason, workspaceNav, type WorkspaceProductFeature } from './model'
 import { createWorkspaceSession, type WorkspaceSessionState } from './session'
 
 export function WorkspaceShell({ slug }: { slug: string }) {
@@ -97,6 +98,8 @@ export function WorkspaceShell({ slug }: { slug: string }) {
             <Route path="users" element={<WorkspaceUsers />} />
             <Route path="invitations" element={<InvitationsPage />} />
             <Route path="feedback" element={<WorkspaceFeedback />} />
+            <Route path="goals" element={<WorkspaceGoals />} />
+            <Route path="goals/:goalId" element={<WorkspaceGoalDetail />} />
             <Route path="feature-usage" element={<WorkspaceFeatureUsage />} />
             <Route path="progress-pulse" element={<WorkspaceProgressPulse />} />
             <Route path="ai-analytics" element={<WorkspaceAIAnalytics />} />
@@ -118,6 +121,7 @@ const ADMIN_ICONS = {
   'admin/users': Users,
   'admin/invitations': MailPlus,
   'admin/feedback': MessageSquareText,
+  'admin/goals': Target,
   'admin/feature-usage': BarChart3,
   'admin/progress-pulse': Activity,
   'admin/ai-analytics': BrainCircuit,
@@ -160,7 +164,7 @@ export function ShellLayout({ children }: { children: ReactNode }) {
       </div>
     </header>
     {adminSection ? <div className="flex min-h-[calc(100vh-65px)] flex-col md:flex-row">
-      <AdminSideNav title="Admin Panel" groups={ADMIN_NAV_GROUPS.map(group => ({
+      <AdminSideNav title="Admin Panel" groups={adminNavGroups(snapshot.features).map(group => ({
         label: group.label,
         links: group.links.map(item => ({ to: `${base}/${item.to}`, label: item.label, end: item.to === 'admin', icon: ADMIN_ICONS[item.to as keyof typeof ADMIN_ICONS] })),
       }))} />

@@ -31,6 +31,17 @@ export const ADMIN_NAV_GROUPS: { label: string; links: NavItem[] }[] = [
 
 export const ADMIN_NAV: NavItem[] = ADMIN_NAV_GROUPS.flatMap(group => group.links)
 
+/** Goals administration is offered only when the workspace is entitled to Goals, has it switched on, and the platform has it ready. */
+export function goalsOffered(features: Feature[]): boolean {
+  const goals = features.find(f => f.feature === 'goals')
+  return Boolean(goals?.entitled && goals.enabled && goals.ready !== false)
+}
+const GOALS_NAV: NavItem = { to: 'admin/goals', label: 'Goals' }
+export function adminNavGroups(features: Feature[]): typeof ADMIN_NAV_GROUPS {
+  if (!goalsOffered(features)) return ADMIN_NAV_GROUPS
+  return ADMIN_NAV_GROUPS.map(group => group.label === 'Overview' ? { ...group, links: [...group.links.slice(0, 3), GOALS_NAV, ...group.links.slice(3)] } : group)
+}
+
 export function allowedFeatures(features: Feature[]): Record<string, boolean> {
   return Object.fromEntries(features.map(f => [f.feature, f.allowed === true]))
 }
@@ -44,7 +55,7 @@ export function workspaceNav(role: Membership['role'], features: Feature[]) {
   const allowed = allowedFeatures(features)
   return {
     learner: LEARNER_NAV.filter(item => item.feature && (allowed[item.feature] || (item.feature === 'prepare' && isManager(role)))),
-    admin: isManager(role) ? ADMIN_NAV : [],
+    admin: isManager(role) ? adminNavGroups(features).flatMap(group => group.links) : [],
   }
 }
 

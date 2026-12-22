@@ -7,7 +7,8 @@ import { Badge } from '@/components/ui/badge'
 import { createGoal, deleteGoal, updateGoal, type GoalCard, type GoalCriteriaInput } from '@/lib/goals-api'
 import { criteriaSummary, dueText } from '@/lib/goalStatus'
 import { GoalProgress, GoalStatusBadge } from './GoalProgress'
-import { GoalDialog, emptyCriteria } from './GoalForm'
+import { GoalDialog } from './GoalForm'
+import { emptyCriteria } from './goalCriteria'
 import { useGoals } from './useGoals'
 
 const CLOSED: GoalCard['status'][] = ['completed', 'completed_late', 'closed']
