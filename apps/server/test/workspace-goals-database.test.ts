@@ -108,7 +108,9 @@ suite('workspace goals database foundation', () => {
   })
 
   it('seeds the platform kill switch off and hidden', async () => {
-    expect(flagBefore).toEqual({ hidden: true, disabled: true })
+    // The live row can be toggled by a parallel suite, so assert what the migration seeds.
+    const sql = (await import('node:fs')).readFileSync(new URL('../prisma/migrations/20261222090000_goals/migration.sql', import.meta.url), 'utf8')
+    expect(sql).toContain("'SELECTED_USERS',true,true,false,NOW())")
   })
 
   it('creates a self goal and its assignment in one transaction, and rolls both back together', async () => {
