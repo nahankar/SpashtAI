@@ -57,7 +57,7 @@ function inputDigest(root, file, profile, publicKey) {
   if (publicKey) inputs.push(['verificationKey', hash(fs.readFileSync(publicKey))]);
   return hash(canonical(inputs));
 }
-export function snapshot({ root, config, plan, publicKey, profile = 'release' }) {
+export function snapshot({ root, config, plan, publicKey, profile = 'release', environment = process.env }) {
   root = fs.realpathSync(path.resolve(root));
   const revision = cleanRevision(root);
   if (!['release', 'focused'].includes(profile)) throw Error('Profile must be release or focused');
@@ -71,7 +71,7 @@ export function snapshot({ root, config, plan, publicKey, profile = 'release' })
     }
   } else validatePlan(root, read(file));
   const inputs = inputDigest(root, file, profile, publicKey);
-  const runtime = hash(canonical(Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+  const runtime = hash(canonical(Object.fromEntries(Object.entries(environment).filter(([key]) =>
     !/^(?:VSCODE_|CODEX_|ELECTRON_|TERM_PROGRAM|TERM_SESSION|COLORTERM$|TERM$|PWD$|OLDPWD$|SHLVL$|_$)/.test(key)))));
   const identity = { root, ...revision, profile, inputs, runtime, node: process.version, executable: process.execPath };
   return { ...identity, file, publicKey, fingerprint: hash(canonical(identity)) };
@@ -152,6 +152,10 @@ export class Coordinator {
       }
       const job = { id: randomUUID(), ...captured, requesters: [owner], label: boundedLabel(options.label, captured.profile),
         status: 'queued', submittedAt: new Date().toISOString() };
+      // Pin execution to the submitter's environment. A worker launched from a different IDE/npm shell
+      // must not silently change provider credentials, PATH or test flags. Never expose this in status.
+      const jobDir = path.join(this.home, 'jobs', job.id); privateDir(jobDir);
+      job.environmentFile = path.join(jobDir, 'environment.json'); atomic(job.environmentFile, { ...process.env });
       state.jobs.push(job); return { id: job.id, joined: false, status: job.status };
     });
   }
@@ -205,7 +209,9 @@ export class Coordinator {
     if (job.waiting) return { state: 'waiting', reason: job.waiting };
     const update = fn => this.transaction(state => fn(state.jobs.find(j => j.id === job.id)));
     try {
-      const current = snapshot({ root: job.root, profile: job.profile, ...(job.profile === 'release' ? { config: job.file, publicKey: job.publicKey } : { plan: job.file }) });
+      const environment = read(privateFile(job.environmentFile));
+      const currentOptions = { root: job.root, profile: job.profile, environment, ...(job.profile === 'release' ? { config: job.file, publicKey: job.publicKey } : { plan: job.file }) };
+      const current = snapshot(currentOptions);
       if (current.fingerprint !== job.fingerprint) throw Error('Queued source, runtime, configuration or authentication changed; resubmit for the current inputs');
       if (probe().length) throw Error('An unmanaged test started before launch; no test was launched');
       const dir = path.join(this.home, 'jobs', job.id); privateDir(dir);
@@ -218,9 +224,9 @@ export class Coordinator {
       try {
         for (const step of steps) {
           // Recheck between focused steps too; none can silently move to another commit.
-          if (snapshot({ root: job.root, profile: job.profile, ...(job.profile === 'release' ? { config: job.file, publicKey: job.publicKey } : { plan: job.file }) }).fingerprint !== job.fingerprint) throw Error('Inputs changed during execution');
+          if (snapshot(currentOptions).fingerprint !== job.fingerprint) throw Error('Inputs changed during execution');
           const result = await new Promise((resolve, reject) => {
-            const child = spawn(step.argv[0], step.argv.slice(1), { cwd: path.resolve(job.root, step.cwd || '.'), env: process.env, stdio: ['ignore', fd, fd], detached: true });
+            const child = spawn(step.argv[0], step.argv.slice(1), { cwd: path.resolve(job.root, step.cwd || '.'), env: environment, stdio: ['ignore', fd, fd], detached: true });
             let timer, killer, expired = false;
             child.once('error', reject);
             child.once('spawn', async () => {
@@ -238,7 +244,7 @@ export class Coordinator {
           if (result.code !== 0 || result.expired) throw Error('Test command failed or timed out; inspect its private log');
         }
       } finally { fs.closeSync(fd); }
-      if (snapshot({ root: job.root, profile: job.profile, ...(job.profile === 'release' ? { config: job.file, publicKey: job.publicKey } : { plan: job.file }) }).fingerprint !== job.fingerprint) throw Error('Inputs changed during execution');
+      if (snapshot(currentOptions).fingerprint !== job.fingerprint) throw Error('Inputs changed during execution');
       let evidence;
       if (job.profile === 'release') {
         const fresh = passes(job.root).filter(f => !before.has(f));
@@ -246,7 +252,7 @@ export class Coordinator {
         evidence = fresh[0];
         try {
           execFileSync(process.execPath, ['tools/release-regression/verify.mjs', '--report', evidence, '--key', job.publicKey, '--commit', job.commit, '--root', job.root],
-            { cwd: job.root, stdio: ['ignore', 'pipe', 'pipe'], timeout: 30_000 });
+            { cwd: job.root, env: environment, stdio: ['ignore', 'pipe', 'pipe'], timeout: 30_000 });
         } catch { throw Error('Canonical signature, commit, policy or freshness verification failed'); }
       }
       await update(j => { j.status = job.profile === 'release' ? 'passed' : 'completed'; j.finishedAt = new Date().toISOString(); j.evidence = evidence; j.stages = recentProgress(job); });

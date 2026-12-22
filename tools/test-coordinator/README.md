@@ -22,6 +22,14 @@ node "$HOME/.spashtai-testing/spasht-test.mjs" status --markdown
 The development checkout also exposes `npm run test:coordinate -- ...`. Prefer the installed command
 across worktrees; it does not add tracked files to a release candidate under test.
 
+On main after adoption, root `npm run regression:test -- --config ...` and `npm run voice:test -- ...`
+are queue-submission entry points too. They print the job ID and an explicit **SUBMITTED ONLY** notice;
+exit 0 means the request was queued/joined, never that tests passed. Follow the job. The worker invokes
+the canonical release runner or developer voice package directly, avoiding recursive submissions.
+`voice:preflight` remains a lightweight prerequisite check, not a release pass. No arbitrary branch's
+test entry points are rewritten while it is running. Do not run raw heavyweight tool commands outside
+the queue to bypass a hold. Set `SPASHT_TEST_OWNER` to label npm requests with your client name.
+
 The coordinator is Mac/Linux tooling (uses `ps` and POSIX process groups). Use Node 20+.
 It is not a multi-machine scheduler. Production shell access and signing-key custody remain separate.
 
@@ -45,6 +53,13 @@ Do not put secrets in labels. The state contains private local paths and fingerp
 Matching **in-flight** requests join one job. Identity includes real checkout path, full commit/tree,
 profile, configuration contents, referenced auth/signing-key content, app/provider `.env` files,
 verification key, Node version/path and material inherited environment. IDE display variables are ignored.
+Each new job saves its submitted process environment in an owner-only `jobs/JOB_ID/environment.json`
+(600 under 700 directories). It may contain inherited credentials: never share/commit it or the private
+state directory. The worker uses that captured environment, so running it from another IDE/npm shell
+cannot substitute different credentials or test flags. Different submissions with different material
+environments remain distinct; a changed environment snapshot blocks execution. Only the standard
+configuration/auth files are read again to detect drift. Delete snapshots manually with other private
+job artifacts after their evidence-retention period, never while a job is active.
 Different stacks/configs/branches are not equivalent. Use the same private runner environment and config
 from all clients; meaningful differences in PATH/provider environment intentionally prevent deduplication.
 No completed pass is cached or reused automatically. A new submission after completion creates a new run.
@@ -117,6 +132,12 @@ Open `tools/test-coordinator/testing.code-workspace` in VS Code for named tasks 
 jobs, view the queue, follow a job and start a worker. It uses the installed shared command and prompts for
 target checkout/private config paths. It does not edit or install anything in active target checkouts.
 Repository `AGENTS.md` and `.github/copilot-instructions.md` document the same workflow for future work.
+When preparing handoff instructions for Copilot, Cursor, Claude or any other agent, explicitly tell it
+to submit future heavy tests to the common queue and follow a matching job. Preserve existing pre-adoption
+runs unchanged and retain the startup hold until those entire runs finish. Do not change a tested commit
+mid-run to adopt this workflow. Older active sessions are not retroactively reconfigured. Supported command
+entry points coordinate cooperating agents; they are not a security boundary against an administrator
+directly launching commands. No additional Cursor or Claude rule files are required.
 
 - `hold --reason "..."`: pause future starts while unmanaged work owns resources. Does not stop a job.
 - `cancel --job ID`: queued jobs only; never kills a running process.

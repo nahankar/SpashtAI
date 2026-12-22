@@ -8,6 +8,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { generateKeyPairSync } from 'node:crypto';
 import { Coordinator, snapshot, git, processIdentity } from '../core.mjs';
+import { submission } from '../entry.mjs';
 
 const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const cli = path.join(source, 'tools/test-coordinator/cli.mjs');
@@ -88,11 +89,18 @@ test('dirty source rejected at submission', async t => {
   const f = fixture(t); f.put(path.join(f.root, 'untracked'), 'changed');
   await assert.rejects(f.coordinator.submit(f.options), /clean/);
 });
-test('configuration, runtime environment and private env drift block queued work', async t => {
-  const f = fixture(t); await f.coordinator.submit(f.options);
-  const old = process.env.COORDINATOR_TEST_MATERIAL_SETTING; process.env.COORDINATOR_TEST_MATERIAL_SETTING = 'changed';
-  try { assert.equal((await f.coordinator.workOnce({ probe: noExternal })).state, 'blocked'); }
-  finally { if (old === undefined) delete process.env.COORDINATOR_TEST_MATERIAL_SETTING; else process.env.COORDINATOR_TEST_MATERIAL_SETTING = old; }
+test('a different worker shell cannot change the captured execution environment', async t => {
+  const f = fixture(t), old = process.env.COORDINATOR_TEST_MATERIAL_SETTING;
+  try {
+    process.env.COORDINATOR_TEST_MATERIAL_SETTING = 'submitter-value';
+    f.put(f.plan, JSON.stringify({ steps: [{ argv: [process.execPath, '-e', 'console.log(process.env.COORDINATOR_TEST_MATERIAL_SETTING)'], timeoutMinutes: 1 }] }));
+    await f.coordinator.submit({ root: f.root, profile: 'focused', plan: f.plan });
+    process.env.COORDINATOR_TEST_MATERIAL_SETTING = 'different-worker-value';
+    assert.equal((await f.coordinator.workOnce({ probe: noExternal })).state, 'completed');
+    const j = (await f.coordinator.status()).jobs[0], log = fs.readFileSync(j.log, 'utf8');
+    assert.match(log, /submitter-value/); assert.doesNotMatch(log, /different-worker-value/);
+    assert.ok(!JSON.stringify(j).includes('submitter-value'));
+  } finally { if (old === undefined) delete process.env.COORDINATOR_TEST_MATERIAL_SETTING; else process.env.COORDINATOR_TEST_MATERIAL_SETTING = old; }
 });
 test('one heavy slot remains reserved while a worker executes', async t => {
   const f = fixture(t, { wait: 300 }); await f.coordinator.submit(f.options);
@@ -179,4 +187,34 @@ test('following status never rewrites state or takes a writer lock', async t => 
   await f.coordinator.status();
   const after = fs.statSync(file);
   assert.equal(after.ino, before.ino); assert.equal(after.mtimeMs, before.mtimeMs);
+});
+test('standard release entry point queues only, retaining config and trusted verification key', async t => {
+  const f = fixture(t); f.put(path.join(f.home, 'spasht-test.mjs'), '');
+  const request = submission('release', ['--config', f.config, '--public-key', f.pub, '--owner', 'Copilot'], { root: f.root, home: f.home });
+  assert.equal(request.args[0], 'submit'); assert.ok(request.args.includes(f.config)); assert.ok(request.args.includes(f.pub));
+  const result = JSON.parse(execFileSync(process.execPath, [cli, ...request.args], { encoding: 'utf8' }));
+  assert.equal(result.status, 'queued'); assert.ok(!fs.existsSync(path.join(f.root, '.release-regression')));
+});
+test('standard voice entry point creates stable private plans and joins duplicates without running them', async t => {
+  const f = fixture(t); f.put(path.join(f.home, 'spasht-test.mjs'), ''); await f.coordinator.hold('Existing run');
+  const argv = ['--target', 'http://localhost:5173', '--scenario', 'elevate-learner'];
+  const a = submission('voice', argv, { root: f.root, home: f.home, owner: 'Cursor' });
+  const b = submission('voice', argv, { root: f.root, home: f.home, owner: 'Claude' });
+  const plan = a.args[a.args.indexOf('--plan') + 1]; assert.equal(plan, b.args[b.args.indexOf('--plan') + 1]);
+  assert.equal(fs.statSync(plan).mode & 0o077, 0);
+  const contents = JSON.parse(fs.readFileSync(plan)); assert.deepEqual(contents.steps[0].argv.slice(-argv.length), argv);
+  assert.ok(contents.steps[0].argv.includes('test:voice'));
+  const first = JSON.parse(execFileSync(process.execPath, [cli, ...a.args], { encoding: 'utf8' }));
+  const second = JSON.parse(execFileSync(process.execPath, [cli, ...b.args], { encoding: 'utf8' }));
+  assert.equal(first.id, second.id); assert.equal(second.joined, true);
+  assert.equal((await f.coordinator.workOnce({ probe: noExternal })).state, 'waiting');
+});
+test('standard entry points fail closed when common installation is missing', t => {
+  const f = fixture(t);
+  assert.throws(() => submission('release', ['--config', f.config], { root: f.root, home: path.join(f.temp, 'not-installed') }), /Install the common/);
+});
+test('tampered captured environment blocks a queued release', async t => {
+  const f = fixture(t); const j = await f.coordinator.submit(f.options);
+  f.put(path.join(f.home, 'jobs', j.id, 'environment.json'), JSON.stringify({ PATH: '/tampered' }));
+  assert.equal((await f.coordinator.workOnce({ probe: noExternal })).state, 'blocked');
 });

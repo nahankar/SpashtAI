@@ -27,9 +27,9 @@
     "agent:dev": "npm run agent:kill; cd apps/agent && . .venv312/bin/activate && python main.py dev",
     "agent:dev:ext": "npm run agent:kill; cd apps/agent && . .venv312/bin/activate && SIGNAL_API_INPROCESS=0 python main.py dev",
     "voice:preflight": "npm --prefix tools/voice-test-candidate run preflight --",
-    "voice:test": "npm --prefix tools/voice-test-candidate run test:voice --",
+    "voice:test": "node tools/test-coordinator/entry.mjs voice",
     "voice:help": "npm --prefix tools/voice-test-candidate run help:voice",
-    "regression:test": "node tools/release-regression/run.mjs",
+    "regression:test": "node tools/test-coordinator/entry.mjs release",
     "regression:gate-tests": "node --test tools/release-regression/test/*.test.mjs",
     "regression:verify": "node tools/release-regression/verify.mjs"
   },
