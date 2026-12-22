@@ -295,19 +295,62 @@ suite('goals counting and recovery (restricted role)', () => {
     expect(healed.reconciledGen).toBe(healed.reconcileGen)
   })
 
-  it('retries once with the new criteria version when an admin edit lands between evaluation and insert', async () => {
+  it('retries with the new criteria version when an admin edit lands between evaluation and insert (controlled interleaving)', async () => {
     const g = await adminGoal(); const a = await assign(g.id)
     const s = await mkSession(learner)
-    // Edit the goal (version 1 -> 2) while a reconcile is mid-flight: the helper rejects the stale version, the retry re-reads.
-    let edited = false
-    const original = db.goalSessionCredit.create.bind(db.goalSessionCredit)
-    const spy = vi.spyOn(db.goalSessionCredit, 'create').mockImplementation(((args: never) => original(args)) as never)
-    spy.mockRestore()
-    await asScope(manager(), () => db.goal.update({ where: { id: g.id }, data: { dueDate: dueIn(40) } }))
-    edited = true
-    const result = await reconcileAs(s.id)
-    expect(edited && result.added).toBe(1)
-    expect((await credits(a.id))[0].goalVersion).toBe(2)
+    // A BEFORE INSERT trigger fires before the row policy's version check. It waits on an advisory lock the test holds,
+    // so the reconcile has already evaluated (version 1) and is parked at the insert while the edit commits.
+    await admin.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION public.goal_test_insert_pause() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+      PERFORM pg_advisory_lock(7270032); PERFORM pg_advisory_unlock(7270032); RETURN NEW; END $$`)
+    await admin.$executeRawUnsafe(`CREATE TRIGGER goalcredit_m_pause_before BEFORE INSERT ON "GoalSessionCredit" FOR EACH ROW EXECUTE FUNCTION public.goal_test_insert_pause()`)
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let held!: () => void
+    const holding = new Promise<void>(resolve => { held = resolve })
+    const holder = admin.$transaction(async tx => { await tx.$executeRaw`SELECT pg_advisory_xact_lock(7270032)`; held(); await gate }, { timeout: 60_000, maxWait: 60_000 })
+    await holding
+    try {
+      const reconciling = reconcileAs(s.id)
+      await new Promise(resolve => setTimeout(resolve, 400))                                   // it is now parked at the insert
+      await asScope(manager(), () => db.goal.update({ where: { id: g.id }, data: { dueDate: dueIn(40) } }))   // commits version 2
+      release(); await holder
+      const result = await reconciling
+      expect(result).toMatchObject({ added: 1, deferred: [] })
+      const [credit] = await credits(a.id)
+      expect(credit.goalVersion).toBe(2)                                                       // the stale version-1 insert was refused and retried
+      expect((await admin.goal.findUniqueOrThrow({ where: { id: g.id } })).criteriaVersion).toBe(2)
+    } finally {
+      release(); await holder.catch(() => undefined)
+      await admin.$executeRawUnsafe('DROP TRIGGER IF EXISTS goalcredit_m_pause_before ON "GoalSessionCredit"')
+    }
+  })
+
+  it('full verification removes a credit whose session focus no longer matches the goal', async () => {
+    const g = await adminGoal(); const a = await assign(g.id)
+    const s = await mkSession(learner)
+    await reconcileAs(s.id)
+    expect(await credits(a.id)).toHaveLength(1)
+    await admin.session.update({ where: { id: s.id }, data: { focusArea: 'confidence' } })
+    await asScope(learnerScope(), () => reconcile.verifyAssignment(a.id))
+    expect(await credits(a.id)).toHaveLength(0)
+  })
+
+  it('sweeps fairly: persistent failures and denials do not starve other assignments under the per-run cap', async () => {
+    const goalsMade = await Promise.all([1, 2, 3].map(n => adminGoal({ title: `Fair ${n}` })))
+    const assigned = [] as Array<{ id: string }>
+    for (const g of goalsMade) assigned.push(await assign(g.id))
+    const failing = assigned.map(a => a.id).sort()[0]                                         // the one the old id-ordered queue would always pick first
+    const real = reconcile.verifyAssignment
+    const spy = vi.spyOn(reconcile, 'verifyAssignment').mockImplementation(async (id, options) => {
+      if (id === failing) throw new Error('persistent failure')
+      return real(id, options)
+    })
+    try {
+      for (let cycle = 0; cycle < 3; cycle += 1) await job.runGoalReconciliationSweep({ limit: 1 })
+    } finally { spy.mockRestore() }
+    const rows = await admin.goalAssignment.findMany({ where: { id: { in: assigned.map(a => a.id) } } })
+    const verified = rows.filter(r => r.verifiedAt !== null).map(r => r.id).sort()
+    expect(verified).toEqual(assigned.map(a => a.id).filter(id => id !== failing).sort())                         // both healthy ones were reached despite cap 1 and a failing first row
   })
 
   it('assigns learners who match an open goal but have no assignment, sessions or history (membership sync)', async () => {

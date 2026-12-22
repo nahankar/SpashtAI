@@ -1,0 +1,11 @@
+{
+  "comment": "Request bodies exactly as apps/web/src/lib/goals-api.ts createGoal() sends them. The web test asserts the client produces them; the server tests assert they are accepted.",
+  "cases": [
+    { "name": "full goal", "input": { "title": "Speak clearly", "description": "Daily practice", "focusArea": "clarity", "targetSessions": 5, "minMinutes": 5, "thresholdScore": 7.5, "dueDate": "2099-01-31" },
+      "body": { "title": "Speak clearly", "description": "Daily practice", "focusArea": "clarity", "targetSessions": 5, "minMinutes": 5, "thresholdScore": 7.5, "dueDate": "2099-01-31", "timeZone": "Asia/Kolkata" } },
+    { "name": "minimal goal, any focus, no optional fields", "input": { "title": "Any", "description": null, "focusArea": null, "targetSessions": 1, "minMinutes": null, "thresholdScore": null, "dueDate": "2099-01-31" },
+      "body": { "title": "Any", "description": null, "focusArea": null, "targetSessions": 1, "minMinutes": null, "thresholdScore": null, "dueDate": "2099-01-31", "timeZone": "Asia/Kolkata" } },
+    { "name": "any focus with overall threshold", "input": { "title": "Overall", "focusArea": null, "targetSessions": 3, "minMinutes": 10, "thresholdScore": 6, "dueDate": "2099-02-01" },
+      "body": { "title": "Overall", "focusArea": null, "targetSessions": 3, "minMinutes": 10, "thresholdScore": 6, "dueDate": "2099-02-01", "timeZone": "Asia/Kolkata" } }
+  ]
+}

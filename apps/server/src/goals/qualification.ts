@@ -36,7 +36,7 @@ export interface AssignmentFacts { id: string; assignedAt: Date; removedAt: Date
 /** Reasons a session does or does not count; the results screen and goal card show these. */
 export type CreditReason =
   | 'counted' | 'not_eligible' | 'not_ended' | 'discarded' | 'skipped' | 'not_tracked' | 'before_assignment' | 'focus_differs'
-  | 'too_short' | 'pending_analysis' | 'no_overall_score' | 'no_skill_score' | 'pacing_unmeasurable' | 'below_threshold' | 'removed'
+  | 'too_short' | 'pending_analysis' | 'no_overall_score' | 'no_skill_score' | 'pacing_unmeasurable' | 'below_threshold' | 'removed' | 'goal_archived'
 
 export interface Qualification {
   qualifies: boolean

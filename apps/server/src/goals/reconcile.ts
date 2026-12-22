@@ -177,7 +177,8 @@ export async function verifyAssignment(
     await prisma.$executeRaw`DELETE FROM "GoalSessionCredit" c WHERE c."assignmentId" = ${assignmentId} AND NOT EXISTS (
       SELECT 1 FROM "Session" s WHERE s.id = c."sessionId" AND s."endedAt" IS NOT NULL AND s."discardedAt" IS NULL
         AND s."progressPulseStatus" = 'tracked' AND s.module = 'elevate' AND s.purpose = 'COMMUNICATION'
-        AND s."focusArea" IS DISTINCT FROM 'snapshot' AND NOT EXISTS (SELECT 1 FROM "PreparationPractice" pp WHERE pp."sessionId" = s.id))`
+        AND s."focusArea" IS DISTINCT FROM 'snapshot' AND NOT EXISTS (SELECT 1 FROM "PreparationPractice" pp WHERE pp."sessionId" = s.id)
+        AND (${assignment.goal.focusArea}::text IS NULL OR s."focusArea" = ${assignment.goal.focusArea}::text))`
   }
   await options.afterRead?.()
   let processed = 0

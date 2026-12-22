@@ -191,34 +191,34 @@ suite('goals use cases (restricted role)', () => {
     await asAdmin(tx => service.setLearnerRemoved(tx, alpha, g.id, theirs.id, owner, true))
     expect(await asLearner(other, tx => service.listMyGoals(tx, other))).toHaveLength(0)
     expect((await asAdmin(tx => service.goalDetail(tx, alpha, g.id, { limit: 100, offset: 0 }))).removed).toBe(1)
-    const assignedAgain = await asAdmin(tx => service.assignAudience(tx, alpha, g.id, fields, { mode: 'everyone' }))
+    const assignedAgain = await asAdmin(tx => service.assignAudience(tx, alpha, g.id, fields, { mode: 'everyone' }, owner))
     expect(assignedAgain.assigned).toBe(0)                                           // tombstones are not re-added by audience refresh
     await asAdmin(tx => service.setLearnerRemoved(tx, alpha, g.id, theirs.id, owner, false))
     expect(await asLearner(other, tx => service.listMyGoals(tx, other))).toHaveLength(1)
     // Criteria are locked after the first counted session; the goal can only be archived, never deleted.
-    await expect(asAdmin(tx => service.updateAdminGoal(tx, alpha, g.id, { goal: criteria({ targetSessions: 9 }) }))).rejects.toMatchObject({ code: 'GOAL_LOCKED' })
-    await expect(asAdmin(tx => service.deleteAdminGoal(tx, alpha, g.id))).rejects.toMatchObject({ code: 'GOAL_LOCKED' })
+    await expect(asAdmin(tx => service.updateAdminGoal(tx, alpha, g.id, { goal: criteria({ targetSessions: 9 }) }), owner)).rejects.toMatchObject({ code: 'GOAL_LOCKED' })
+    await expect(asAdmin(tx => service.deleteAdminGoal(tx, alpha, g.id, owner))).rejects.toMatchObject({ code: 'GOAL_LOCKED' })
   })
 
   it('archives (live results remain), restores, duplicates, recalculates and deletes untouched goals', async () => {
     const g = await createAdmin({ mode: 'individual', userIds: [learner] }, { targetSessions: 2 })
-    await asAdmin(tx => service.updateAdminGoal(tx, alpha, g.id, { goal: criteria({ targetSessions: 2, title: 'Edited before progress' }) }))
+    await asAdmin(tx => service.updateAdminGoal(tx, alpha, g.id, { goal: criteria({ targetSessions: 2, title: 'Edited before progress' }) }, owner))
     const s = await mkSession(learner)
     await reconcileAs(s.id)
-    await asAdmin(tx => service.setGoalArchived(tx, alpha, g.id, true))
+    await asAdmin(tx => service.setGoalArchived(tx, alpha, g.id, true, owner))
     const archived = (await asLearner(learner, tx => service.listMyGoals(tx, learner)))[0]
     expect(archived).toMatchObject({ archived: true, total: 1, status: 'closed' })
-    await expect(asAdmin(tx => service.updateAdminGoal(tx, alpha, g.id, { goal: criteria() }))).rejects.toMatchObject({ code: 'GOAL_ARCHIVED' })
+    await expect(asAdmin(tx => service.updateAdminGoal(tx, alpha, g.id, { goal: criteria() }), owner)).rejects.toMatchObject({ code: 'GOAL_ARCHIVED' })
     // Archived results are current, not frozen: a later skip changes them once reconciled.
     await admin.session.update({ where: { id: s.id }, data: { progressPulseStatus: 'skipped' } })
     await reconcileAs(s.id)
     expect((await asLearner(learner, tx => service.listMyGoals(tx, learner)))[0]).toMatchObject({ total: 0 })
-    await asAdmin(tx => service.setGoalArchived(tx, alpha, g.id, false))
+    await asAdmin(tx => service.setGoalArchived(tx, alpha, g.id, false, owner))
     const copy = await asAdmin(tx => service.duplicateAdminGoal(tx, alpha, owner, g.id, { dueDate: dueIn(60).toISOString().slice(0, 10) }))
     expect(await admin.goalAssignment.count({ where: { goalId: copy.id } })).toBe(0)
-    expect(await asAdmin(tx => service.assignAudience(tx, alpha, copy.id, fields, { mode: 'everyone' }))).toEqual({ assigned: 2 })
-    expect(await asAdmin(tx => service.recalculateGoal(tx, alpha, copy.id))).toEqual({ queued: 2 })
-    await asAdmin(tx => service.deleteAdminGoal(tx, alpha, copy.id))
+    expect(await asAdmin(tx => service.assignAudience(tx, alpha, copy.id, fields, { mode: 'everyone' }, owner))).toEqual({ assigned: 2 })
+    expect(await asAdmin(tx => service.recalculateGoal(tx, alpha, copy.id, owner))).toEqual({ queued: 2 })
+    await asAdmin(tx => service.deleteAdminGoal(tx, alpha, copy.id, owner))
     expect(await admin.goal.count({ where: { id: copy.id } })).toBe(0)
   })
 
@@ -245,5 +245,67 @@ suite('goals use cases (restricted role)', () => {
     expect(await reasons(skipped.id)).toMatchObject({ counted: false, reason: 'skipped' })
     // Not mine: no information about another learner's session.
     await expect(asLearner(other, tx => service.goalsForSession(tx, other, good.id))).rejects.toMatchObject({ code: 'SESSION_NOT_FOUND' })
+  })
+
+  it('accepts the exact self-goal payload the browser sends (contract fixture), with and without optional fields', async () => {
+    const fixture = JSON.parse((await import('node:fs')).readFileSync(new URL('./fixtures/goals-self-goal-contract.json', import.meta.url), 'utf8')) as { cases: Array<{ name: string; body: Record<string, unknown> }> }
+    expect(fixture.cases.length).toBeGreaterThan(2)
+    for (const c of fixture.cases) {
+      await expect(asLearner(learner, tx => service.createSelfGoal(tx, learner, c.body, 'Asia/Kolkata')), c.name).resolves.toEqual(expect.any(String))
+    }
+  })
+
+  it('keeps suspended learners out of the assigned total and reports them separately', async () => {
+    const g = await createAdmin({ mode: 'everyone' })
+    await admin.workspaceMember.update({ where: { id: members[`${alpha}:${other}`] }, data: { state: 'SUSPENDED' } })
+    try {
+      const row = (await asAdmin(tx => service.listAdminGoals(tx, alpha))).find(r => r.id === g.id)
+      expect(row).toMatchObject({ assigned: 1, suspended: 1 })
+    } finally { await admin.workspaceMember.update({ where: { id: members[`${alpha}:${other}`] }, data: { state: 'ACTIVE' } }) }
+  })
+
+  it('does not call a session on an archived goal "pending analysis": it cannot count', async () => {
+    const g = await createAdmin({ mode: 'everyone' })
+    await asAdmin(tx => service.setGoalArchived(tx, alpha, g.id, true, owner))
+    const s = await mkSession(learner)
+    await reconcileAs(s.id)
+    const [result] = await asLearner(learner, tx => service.goalsForSession(tx, learner, s.id))
+    expect(result).toMatchObject({ counted: false, reason: 'goal_archived' })
+  })
+
+  it('pages the completion table with a stable order and a total', async () => {
+    const g = await createAdmin({ mode: 'everyone' })
+    const first = await asAdmin(tx => service.goalDetail(tx, alpha, g.id, { limit: 1, offset: 0 }))
+    const second = await asAdmin(tx => service.goalDetail(tx, alpha, g.id, { limit: 1, offset: 1 }))
+    expect(first.totalRows).toBe(2)
+    expect([first.rows.length, second.rows.length]).toEqual([1, 1])
+    expect(first.rows[0].userId).not.toBe(second.rows[0].userId)
+  })
+
+  it('selects individual learners by search, and extends several (or the whole goal) with an audit trail', async () => {
+    const found = await asAdmin(tx => service.searchLearners(tx, alpha, 'ga-'))
+    expect(found.map(l => l.userId).sort()).toEqual([learner, other].sort())
+    expect(await asAdmin(tx => service.searchLearners(tx, alpha, 'no-such-person'))).toEqual([])
+    const g = await createAdmin({ mode: 'individual', userIds: [learner, other] })
+    const rows = await admin.goalAssignment.findMany({ where: { goalId: g.id } })
+    const later = dueIn(50).toISOString().slice(0, 10)
+    const result = await asAdmin(tx => service.extendDueDates(tx, alpha, g.id, rows.map(r => r.id), owner, { dueDate: later }))
+    expect(result).toEqual({ extended: 2 })
+    expect((await asLearner(learner, tx => service.listMyGoals(tx, learner)))[0]).toMatchObject({ extended: true, effectiveDueDate: later })
+    const audits = await admin.workspaceAudit.findMany({ where: { workspaceId: alpha, subjectId: g.id }, orderBy: { createdAt: 'asc' } })
+    expect(audits.map(a => a.action)).toEqual(['goal_created', 'goal_due_extended'])
+    expect(JSON.stringify(audits.map(a => a.metadata))).not.toMatch(/@|title/)       // content-free
+  })
+
+  it('after a session counted, title, description and a later due date stay editable; criteria do not', async () => {
+    const g = await createAdmin({ mode: 'individual', userIds: [learner] }, { targetSessions: 2 })
+    const s = await mkSession(learner)
+    await reconcileAs(s.id)
+    const later = dueIn(60).toISOString().slice(0, 10)
+    await asAdmin(tx => service.updateAdminGoal(tx, alpha, g.id, { goal: criteria({ targetSessions: 2, title: 'Renamed after progress', description: 'Now with details', dueDate: later }) }, owner))
+    const row = await admin.goal.findUniqueOrThrow({ where: { id: g.id } })
+    expect([row.title, row.description, row.dueDate.toISOString().slice(0, 10)]).toEqual(['Renamed after progress', 'Now with details', later])
+    await expect(asAdmin(tx => service.updateAdminGoal(tx, alpha, g.id, { goal: criteria({ targetSessions: 5, dueDate: later }) }), owner)).rejects.toMatchObject({ code: 'GOAL_LOCKED' })
+    await expect(asAdmin(tx => service.updateAdminGoal(tx, alpha, g.id, { goal: criteria({ targetSessions: 2, dueDate: criteria().dueDate }) }), owner)).rejects.toMatchObject({ code: 'GOAL_LOCKED' })   // shortening
   })
 })

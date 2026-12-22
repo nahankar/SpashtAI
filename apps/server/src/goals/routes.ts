@@ -22,22 +22,26 @@ async function requireGoals(req: Request, res: Response, next: NextFunction) {
 }
 goalsRouter.use(requireAuth, requireWorkspaceProduct('goals'), requireGoals)
 
+/** The handlers behind the guards, exported so the HTTP contract can be tested with a stand-in identity. */
+export const goalsApi = Router()
 type Handler = (req: Request, userId: string) => Promise<unknown>
 const handle = (handler: Handler, status = 200) => async (req: Request, res: Response, next: NextFunction) => {
   try { res.status(status).json(await handler(req, req.user!.userId)) } catch (error) { next(error) }
 }
 
-goalsRouter.get('/', handle(async (_req, userId) => ({ goals: await prisma.$transaction(tx => goals.listMyGoals(tx, userId)) })))
-goalsRouter.post('/', handle(async (req, userId) => {
+goalsApi.get('/', handle(async (_req, userId) => ({ goals: await prisma.$transaction(tx => goals.listMyGoals(tx, userId)) })))
+goalsApi.post('/', handle(async (req, userId) => {
   const zone = currentDataScope()?.timeZone
   return { id: await prisma.$transaction(tx => goals.createSelfGoal(tx, userId, req.body, zone)) }
 }, 201))
-goalsRouter.patch('/:id', handle(async (req, userId) => { await prisma.$transaction(tx => goals.updateSelfGoal(tx, userId, idSchema.parse(req.params.id), req.body)); return { ok: true } }))
-goalsRouter.delete('/:id', handle(async (req, userId) => { await prisma.$transaction(tx => goals.deleteSelfGoal(tx, userId, idSchema.parse(req.params.id))); return { ok: true } }))
-goalsRouter.get('/for-session/:sessionId', handle(async (req, userId) => ({ outcomes: await prisma.$transaction(tx => goals.goalsForSession(tx, userId, idSchema.parse(req.params.sessionId))) })))
+goalsApi.patch('/:id', handle(async (req, userId) => { await prisma.$transaction(tx => goals.updateSelfGoal(tx, userId, idSchema.parse(req.params.id), req.body)); return { ok: true } }))
+goalsApi.delete('/:id', handle(async (req, userId) => { await prisma.$transaction(tx => goals.deleteSelfGoal(tx, userId, idSchema.parse(req.params.id))); return { ok: true } }))
+goalsApi.get('/for-session/:sessionId', handle(async (req, userId) => ({ outcomes: await prisma.$transaction(tx => goals.goalsForSession(tx, userId, idSchema.parse(req.params.sessionId))) })))
 
-goalsRouter.use((error: unknown, _req: Request, res: Response, next: NextFunction) => {
+goalsApi.use((error: unknown, _req: Request, res: Response, next: NextFunction) => {
   if (error instanceof WorkspaceError) return void res.status(error.status).json({ error: error.message, code: error.code, ...error.details })
   if (error instanceof ZodError) return void res.status(400).json({ error: 'Check the goal details', code: 'INVALID_INPUT', issues: error.issues.map(issue => ({ path: issue.path, message: issue.message })) })
   next(error)
 })
+
+goalsRouter.use(goalsApi)

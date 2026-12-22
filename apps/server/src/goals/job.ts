@@ -13,40 +13,45 @@ const stats = (): GoalSweepStats => ({ assignments: 0, processed: 0, unfinished:
 /**
  * Due when a newer request exists (reconcileGen > reconciledGen) or the last full verification is older than
  * VERIFY_INTERVAL_HOURS (or never happened). In a learner scope RLS limits rows to that learner; the Personal sweep runs
- * unscoped and is limited to Personal rows, paged by id so one failing assignment cannot starve the rest.
+ * unscoped and is limited to Personal rows.
+ *
+ * Fairness: rows are taken least-recently-touched first ("updatedAt", id) and every row a run visits is touched, whether it
+ * succeeded, failed or was denied. A permanently failing or member-disabled row therefore goes to the back of the line
+ * instead of consuming the per-run cap every cycle, and later rows are reached on the next cycles.
  */
-async function dueAssignmentIds(limit: number, after?: string): Promise<Array<{ id: string; userId: string }>> {
+async function dueAssignmentIds(limit: number, skip: string[]): Promise<Array<{ id: string; userId: string }>> {
   const scope = currentDataScope()
   const interval = `${VERIFY_INTERVAL_HOURS} hours`
   return scope
     ? prisma.$queryRaw<Array<{ id: string; userId: string }>>`SELECT id, "userId" FROM "GoalAssignment"
         WHERE "userId" = ${scope.actorId} AND "workspaceId" = ${scope.workspaceId} AND "removedAt" IS NULL
           AND ("reconcileGen" > "reconciledGen" OR "verifiedAt" IS NULL OR "verifiedAt" < now() - ${interval}::interval)
-          AND (${after ?? null}::text IS NULL OR id > ${after ?? null}::text)
-        ORDER BY id LIMIT ${limit}`
+          AND NOT (id = ANY(${skip}::text[]))
+        ORDER BY "updatedAt", id LIMIT ${limit}`
     : prisma.$queryRaw<Array<{ id: string; userId: string }>>`SELECT id, "userId" FROM "GoalAssignment"
         WHERE "workspaceKind" = 'PERSONAL' AND "removedAt" IS NULL
           AND ("reconcileGen" > "reconciledGen" OR "verifiedAt" IS NULL OR "verifiedAt" < now() - ${interval}::interval)
-          AND (${after ?? null}::text IS NULL OR id > ${after ?? null}::text)
-        ORDER BY id LIMIT ${limit}`
+          AND NOT (id = ANY(${skip}::text[]))
+        ORDER BY "updatedAt", id LIMIT ${limit}`
 }
+/** Moves a visited row to the back of the queue without changing anything else (seenCreditCount is learner-writable; updatedAt is bumped). */
+const touch = (id: string) => prisma.goalAssignment.updateMany({ where: { id }, data: { seenCreditCount: { increment: 0 } } }).catch(() => undefined)
 
 /** One learner scope (or the Personal pass): verify due assignments, bounded per run. */
-async function reconcileDueInCurrentScope(total: GoalSweepStats): Promise<void> {
+async function reconcileDueInCurrentScope(total: GoalSweepStats, limitOverride?: number): Promise<void> {
   const scope = currentDataScope()
   if (scope && !(await goalsEnabledHere())) return
-  const limit = scope ? ASSIGNMENTS_PER_RUN : PERSONAL_ASSIGNMENTS_PER_SWEEP
+  const limit = limitOverride ?? (scope ? ASSIGNMENTS_PER_RUN : PERSONAL_ASSIGNMENTS_PER_SWEEP)
   const allowed = new Map<string, boolean>()
-  let after: string | undefined
-  let seen = 0
-  while (seen < limit) {
-    const rows = await dueAssignmentIds(Math.min(50, limit - seen), after)
+  const visited: string[] = []
+  while (visited.length < limit) {
+    const rows = await dueAssignmentIds(Math.min(50, limit - visited.length), visited)
     if (!rows.length) break
     for (const row of rows) {
-      after = row.id; seen += 1
+      visited.push(row.id)
       if (!scope) {
         if (!allowed.has(row.userId)) allowed.set(row.userId, await goalsEnabledHere(row.userId))
-        if (!allowed.get(row.userId)) continue
+        if (!allowed.get(row.userId)) { await touch(row.id); continue }
       }
       total.assignments += 1
       try {
@@ -55,17 +60,17 @@ async function reconcileDueInCurrentScope(total: GoalSweepStats): Promise<void> 
         if (!result.finished) total.unfinished += 1
       } catch (error) {
         total.failures += 1
-        logger.error({ err: error, assignmentId: row.id }, 'Goals: verification of one assignment failed; it stays due and retries next cycle')
+        await touch(row.id)
+        logger.error({ err: error, assignmentId: row.id }, 'Goals: verification of one assignment failed; it goes to the back of the queue and retries on a later cycle')
       }
     }
-    if (rows.length < Math.min(50, limit)) break
   }
 }
 
 /** Recovery sweep (every 15 minutes): Personal pass, then once per organization learner with due work. */
-export async function runGoalReconciliationSweep(): Promise<GoalSweepStats> {
+export async function runGoalReconciliationSweep(options: { limit?: number } = {}): Promise<GoalSweepStats> {
   const total = stats()
-  await sweepAllScopes('goal_reconciliation', () => reconcileDueInCurrentScope(total))
+  await sweepAllScopes('goal_reconciliation', () => reconcileDueInCurrentScope(total, options.limit))
   if (total.assignments || total.failures) logger.info({ ...total }, 'Goals: reconciliation sweep finished')
   return total
 }
