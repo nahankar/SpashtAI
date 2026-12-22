@@ -1,6 +1,7 @@
 import { ProgressPulseCard } from '@/components/analytics/ProgressPulseCard'
 import { useFeatureFlags } from '@/contexts/FeatureFlagsContext'
 import { useFeatureMilestone } from '@/hooks/useFeatureMilestone'
+import { GoalsStrip } from '@/components/goals/GoalsStrip'
 
 export function ProgressPulse() {
   const { isEnabled } = useFeatureFlags()
@@ -20,6 +21,7 @@ export function ProgressPulse() {
             : 'Progress tracking will appear when coaching modules are enabled.'}
         </p>
       </div>
+      <GoalsStrip />
       <ProgressPulseCard />
     </div>
   )

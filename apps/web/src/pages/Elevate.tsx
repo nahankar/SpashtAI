@@ -8,6 +8,9 @@ import { LiveSessionRoom } from '@/features/live-session/components/LiveSessionR
 import { useCallback, useEffect, useMemo, useState, useRef } from 'react'
 import { SessionFilters, type SortField, type SortDir } from '@/components/SessionFilters'
 import { useSearchParams, useNavigate, Link } from 'react-router-dom'
+import { GoalsPanel } from '@/components/goals/GoalsPanel'
+import { GoalSetupNote } from '@/components/goals/GoalSetupNote'
+import { SessionGoalResult } from '@/components/goals/SessionGoalResult'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -105,6 +108,8 @@ export function Elevate() {
   const [focusArea, setFocusArea] = useState(
     inboundFocus && inboundFocus !== 'snapshot' ? inboundFocus : ''
   )
+  // Goals: the goal the learner pressed Start on (prefills the focus area; the note explains whether the session can count).
+  const [goalId, setGoalId] = useState<string | null>(null)
   const recorderRef = useRef<SessionRecorderHandle>(null)
   const [isCompletedSessionView, setIsCompletedSessionView] = useState(false)
   const [loadingViewedSession, setLoadingViewedSession] = useState(Boolean(viewSessionId))
@@ -1103,6 +1108,9 @@ export function Elevate() {
           </div>
         </div>
 
+        <GoalsPanel timeZone={Intl.DateTimeFormat().resolvedOptions().timeZone}
+          onStart={goal => { setGoalId(goal.goalId); if (goal.focusArea) setFocusArea(goal.focusArea); setShowHistory(false) }} />
+
         {recommendation && !inboundNewSession && (
           <Card className="border-2 border-primary/20 bg-gradient-to-r from-primary/5 to-transparent">
             <CardContent className="py-4">
@@ -1529,6 +1537,7 @@ export function Elevate() {
                   </select>
                   </>
                 )}
+                {!prepareLaunch && <div className="mt-2"><GoalSetupNote focusArea={focusArea} preferredGoalId={goalId} /></div>}
                 {inboundContext && (
                   <p className="mt-1 rounded-md bg-primary/5 px-2 py-1.5 text-xs text-primary">
                     From Replay: <span className="font-medium">{inboundContext}</span>
@@ -1598,6 +1607,7 @@ export function Elevate() {
               className="space-y-4"
             >
               {!prepareLaunch && <AutomaticDeliveryStatus sessionId={viewSessionId} />}
+              {!prepareLaunch && !reviewingOther && <SessionGoalResult sessionId={viewSessionId} />}
               {viewFocusArea === 'snapshot' && inboundFullReport && viewSessionId && (
                 <Button
                   variant="ghost"
