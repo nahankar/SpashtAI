@@ -168,6 +168,10 @@ model User {
   progressPulse           ProgressPulse[]
   feedback                UserFeedback[]
   coachThreads            CoachThread[]
+  goalsOwned              Goal[]                @relation("GoalOwner")
+  goalsCreated            Goal[]                @relation("GoalCreator")
+  goalAssignments         GoalAssignment[]
+  goalCredits             GoalSessionCredit[]
   coachHomeResultReceipts CoachHomeResultReceipt[]
   featureGrants           UserFeatureGrant[]
   bankQuestionsCreated    QuestionBankQuestion[] @relation("BankQuestionCreator")
@@ -255,6 +259,9 @@ model Workspace {
   progressPulses   ProgressPulse[]
   featureUsage     FeatureUsage[]
   coachThreads     CoachThread[]
+  goals            Goal[]
+  goalAssignments  GoalAssignment[]
+  goalCredits      GoalSessionCredit[]
   coachReceipts    CoachHomeResultReceipt[]
   feedback         UserFeedback[]
   recordingAcknowledgments RecordingAcknowledgment[]
@@ -684,6 +691,7 @@ model Session {
   segments            SessionSegment[]
   turns               SessionTurn[]
   preparationPractice PreparationPractice?
+  goalCredits         GoalSessionCredit[]
 
   @@index([workspaceId, userId, startedAt])
   @@index([userId, startedAt])
@@ -1671,4 +1679,99 @@ model EmailSignInCode {
   attempts       Int      @default(0)
   windowStart    DateTime
   sends          Int      @default(0)
+}
+
+// Goals (slice 1, Elevate only). Criteria lock permanently through the trigger-set
+// firstCreditAt markers; see docs/GOALS.md and migration 20261217090000_goals.
+model Goal {
+  workspaceId   String        @default("")
+  workspaceKind WorkspaceKind @default(PERSONAL)
+  workspace     Workspace     @relation(fields: [workspaceId, workspaceKind], references: [id, kind], onDelete: Cascade, onUpdate: NoAction)
+  id            String        @id @default(cuid())
+  source        String // 'self' | 'admin'
+  ownerId       String? // self goals only (deleted with the learner)
+  owner         User?         @relation("GoalOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  createdById   String? // admin goals; cleared when the creator is erased
+  createdBy     User?         @relation("GoalCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  title         String        @db.VarChar(120)
+  description   String?       @db.VarChar(500)
+  focusArea     String? // null means any Elevate communication session
+  targetSessions Int
+  minMinutes    Int?
+  thresholdScore Decimal?     @db.Decimal(3, 1)
+  dueDate       DateTime      @db.Date
+  timeZone      String // copied from the workspace at creation, never changed
+  status        String        @default("active") // 'active' | 'archived'
+  archivedAt    DateTime?     @db.Timestamptz(3)
+  audienceMode  String // 'self' | 'everyone' | 'rule' | 'individual'
+  audience      Json          @default("{}")
+  autoAssignNew Boolean       @default(false)
+  criteriaVersion Int         @default(1)
+  firstCreditAt DateTime?     @db.Timestamptz(3)
+  duplicatedFromId String?
+  createdAt     DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime      @default(now()) @updatedAt @db.Timestamptz(3)
+  assignments   GoalAssignment[]
+  credits       GoalSessionCredit[]
+
+  @@index([workspaceId, status, dueDate])
+  @@index([ownerId])
+}
+
+model GoalAssignment {
+  workspaceId   String        @default("")
+  workspaceKind WorkspaceKind @default(PERSONAL)
+  workspace     Workspace     @relation(fields: [workspaceId, workspaceKind], references: [id, kind], onDelete: Cascade, onUpdate: NoAction)
+  id            String        @id @default(cuid())
+  goalId        String
+  goal          Goal          @relation(fields: [goalId], references: [id], onDelete: Cascade)
+  userId        String
+  user          User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  via           String // 'self' | 'individual' | 'rule' | 'late_join'
+  assignedAt    DateTime      @default(now()) @db.Timestamptz(3)
+  dueDateOverride DateTime?   @db.Date
+  extendedById  String?
+  extendedAt    DateTime?     @db.Timestamptz(3)
+  firstCreditAt DateTime?     @db.Timestamptz(3)
+  removedAt     DateTime?     @db.Timestamptz(3)
+  removedById   String?
+  reconcileGen  Int           @default(0)
+  reconciledGen Int           @default(0)
+  verifiedAt    DateTime?     @db.Timestamptz(3)
+  verifyCursor  String? // paged full verification: last verified "<startedAt ISO>|<sessionId>"
+  verifyGen     Int           @default(0) // reconcileGen the cursor pass started at
+  seenCreditCount Int         @default(0)
+  createdAt     DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime      @default(now()) @updatedAt @db.Timestamptz(3)
+  credits       GoalSessionCredit[]
+
+  @@unique([goalId, userId])
+  @@unique([id, goalId])
+  @@index([workspaceId, userId])
+  @@index([userId, removedAt])
+  @@index([verifiedAt])
+}
+
+model GoalSessionCredit {
+  workspaceId   String        @default("")
+  workspaceKind WorkspaceKind @default(PERSONAL)
+  workspace     Workspace     @relation(fields: [workspaceId, workspaceKind], references: [id, kind], onDelete: Cascade, onUpdate: NoAction)
+  id            String        @id @default(cuid())
+  assignmentId  String
+  goalId        String
+  assignment    GoalAssignment @relation(fields: [assignmentId, goalId], references: [id, goalId], onDelete: Cascade)
+  goal          Goal          @relation(fields: [goalId], references: [id], onDelete: Cascade)
+  userId        String
+  user          User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sessionId     String
+  session       Session       @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  sessionStartedAt DateTime   @db.Timestamptz(3)
+  minutes       Int
+  goalVersion   Int
+  createdAt     DateTime      @default(now()) @db.Timestamptz(3)
+
+  @@unique([assignmentId, sessionId])
+  @@index([goalId, userId])
+  @@index([sessionId])
+  @@index([assignmentId, sessionStartedAt, sessionId])
 }

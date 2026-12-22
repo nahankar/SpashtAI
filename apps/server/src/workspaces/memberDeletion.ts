@@ -37,6 +37,12 @@ export async function eraseMemberHistory(tx: WorkspaceTx, scope: Awaited<ReturnT
   await tx.coachHomeResultReceipt.deleteMany({ where })
   await tx.userFeedback.deleteMany({ where })
   await tx.progressPulse.deleteMany({ where })
+  // Goals: credits, assignments and the learner's own self goals. Admin goals stay (and keep their permanent
+  // lock markers); an erased creator is unlinked.
+  await tx.goalSessionCredit.deleteMany({ where })
+  await tx.goalAssignment.deleteMany({ where })
+  await tx.goal.deleteMany({ where: { workspaceId: scope.workspace.id, source: 'self', ownerId: userId } })
+  await tx.goal.updateMany({ where: { workspaceId: scope.workspace.id, source: 'admin', createdById: userId }, data: { createdById: null } })
   await tx.featureUsage.deleteMany({ where })
   await tx.workspaceAnalyticsQuery.deleteMany({ where: { workspaceId: scope.workspace.id, authorId: userId } })
   return { sessionsQueued: sessions.count, replaysDeleted: replays.length, feedbackDeleted: feedback.length }

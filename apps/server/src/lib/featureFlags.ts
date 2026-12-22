@@ -5,7 +5,7 @@ import { canReviewWorkspaceSessions, currentDataScope, type DataScope } from './
 /** Product modules that may be shown in navigation and counted in Pulse. */
 export type PlatformFeature = 'elevate' | 'replay' | 'prepare' | 'interviews' | 'quick_try'
 /** Controlled capabilities that are enabled from Admin but are not modules. */
-export type InternalFeature = 'delivery_moments' | 'session_chat' | 'interview_evaluator' | 'interview_voice' | 'interview_adaptive' | 'interview_conversation'
+export type InternalFeature = 'delivery_moments' | 'session_chat' | 'interview_evaluator' | 'interview_voice' | 'interview_adaptive' | 'interview_conversation' | 'goals'
 export type ConfigurableFeature = PlatformFeature | InternalFeature
 
 export const PLATFORM_FEATURES: PlatformFeature[] = ['elevate', 'replay', 'prepare', 'interviews', 'quick_try']
@@ -17,6 +17,7 @@ export const CONFIGURABLE_FEATURES: ConfigurableFeature[] = [
   'interview_voice',
   'interview_adaptive',
   'interview_conversation',
+  'goals',
 ]
 const PULSE_FEATURES: PlatformFeature[] = ['elevate', 'replay', 'prepare']
 
@@ -36,6 +37,9 @@ const DEFAULT_FLAGS: Array<{
   hidden: boolean
   disabled: boolean
 }> = [
+  { feature: 'goals', label: 'Goals · pilot',
+    description: 'Practice goals for Elevate. Organizations also need the workspace goals entitlement; Personal needs an individual grant. Global kill switch: disable to stop every Goals read and write.',
+    audience: 'SELECTED_USERS', hidden: true, disabled: true },
   { feature: 'interview_conversation', label: 'Interview conversation · learner pilot',
     description: 'Automatic answer completion and next question in new interview practices. Finish, Skip and Next stay as fallbacks. Requires Interviews and Interview voice access.',
     audience: 'SELECTED_USERS', hidden: true, disabled: true },
@@ -179,6 +183,7 @@ export async function getFeatureFlagsMap(): Promise<FeatureFlagsMap> {
   await ensureFeatureFlags()
   const rows = await prisma.platformFeatureFlag.findMany()
   const map: FeatureFlagsMap = {
+    goals: { hidden: true, disabled: true, audience: 'SELECTED_USERS', overlayComment: null, overlayPosition: 'center' },
     interview_conversation: { hidden: true, disabled: true, audience: 'SELECTED_USERS', overlayComment: null, overlayPosition: 'center' },
     interview_adaptive: { hidden: true, disabled: true, audience: 'SELECTED_USERS', overlayComment: null, overlayPosition: 'center' },
     interview_voice: { hidden: true, disabled: true, audience: 'SELECTED_USERS', overlayComment: null, overlayPosition: 'center' },
@@ -214,6 +219,7 @@ export async function getFeatureFlagsMap(): Promise<FeatureFlagsMap> {
 const ORGANIZATION_PRODUCTS: Partial<Record<ConfigurableFeature, string>> = {
   elevate: 'elevate', replay: 'replay', prepare: 'prepare', interviews: 'interviews',
   interview_voice: 'interviews', interview_adaptive: 'interviews', interview_conversation: 'interviews',
+  goals: 'goals',
 }
 
 /**

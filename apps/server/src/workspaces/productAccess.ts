@@ -33,6 +33,8 @@ export const WORKSPACE_FEATURE_READINESS: Record<WorkspaceFeatureId, boolean> = 
   coach: false,
   prepare: false,
   reprocess: false,
+  // Ships ready but dark: the global `goals` platform flag is seeded hidden and disabled, and no workspace is entitled.
+  goals: true,
 }
 
 /**
@@ -45,6 +47,7 @@ export const PLATFORM_FLAGS_FOR: Partial<Record<WorkspaceFeatureId, string[]>> =
   replay: ['replay'],
   interviews: ['interviews', 'interview_voice'],
   prepare: ['prepare'],
+  goals: ['goals'],
 }
 
 type FlagRow = { feature: string; hidden: boolean; disabled: boolean }

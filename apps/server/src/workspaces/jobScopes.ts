@@ -11,6 +11,8 @@ export type WorkspaceJob =
   | 'session_inactivity'
   | 'audio_enrichment'
   | 'learner_evaluation'
+  | 'goal_reconciliation'
+  | 'goal_membership_sync'
 
 export type JobScopeCursor = { workspaceId: string; userId: string }
 export const JOB_SCOPE_PAGE = 50

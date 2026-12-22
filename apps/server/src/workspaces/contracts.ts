@@ -2,7 +2,7 @@ import { z } from 'zod'
 import { accessPolicySchema } from '../lib/signInPolicyContracts'
 
 export const WORKSPACE_FEATURES = ['coach', 'elevate', 'replay', 'interviews', 'prepare', 'progress_pulse',
-  'feedback', 'pro', 'ultra', 'audio_export', 'text_export', 'reprocess'] as const
+  'feedback', 'pro', 'ultra', 'audio_export', 'text_export', 'reprocess', 'goals'] as const
 export const featureSchema = z.enum(WORKSPACE_FEATURES)
 export const memberRoleSchema = z.enum(['OWNER', 'ADMIN', 'LEARNER'])
 export const idSchema = z.string().min(1).max(160)
