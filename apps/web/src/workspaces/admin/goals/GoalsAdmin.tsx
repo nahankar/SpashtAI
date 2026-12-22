@@ -50,11 +50,30 @@ const tz = () => Intl.DateTimeFormat().resolvedOptions().timeZone
 const toInput = (g: AdminGoalRow): GoalCriteriaInput => ({ title: g.title, description: g.description, focusArea: g.focusArea, targetSessions: g.targetSessions,
   minMinutes: g.minMinutes, thresholdScore: g.thresholdScore, dueDate: g.dueDate })
 
+/** Person + workspace. Views are keyed by it so a pending continuation of one person's or workspace's page dies with the page. */
+function useIdentity() {
+  const { user } = useAuth()
+  return identityKey(user?.id, getActiveWorkspace()?.workspaceId)
+}
+
+/** True until the component unmounts: continuations of async actions check it before navigating or touching state. */
+function useAlive() {
+  const alive = useRef(true)
+  useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
+  return alive
+}
+
 export function WorkspaceGoals() {
+  const identity = useIdentity()
+  return <GoalsList key={identity} />
+}
+
+function GoalsList() {
   const { slug, snapshot } = useWorkspaceShell()
   const navigate = useNavigate()
   const { data, error, loading, refresh } = useAdminLoad(() => adminGoalsApi.list(), [])
   const [creating, setCreating] = useState(false)
+  const alive = useAlive()
   const base = `/w/${encodeURIComponent(slug)}/admin/goals`
   return <div className="space-y-5">
     <PageHeader title="Goals" description={`Practice goals for learners in ${snapshot.workspace.name}. Sessions count once they are tracked in Progress Pulse.`}
@@ -72,7 +91,7 @@ export function WorkspaceGoals() {
           <TableCell className="text-right tabular-nums">{goal.completed + goal.completedLate}{goal.completedLate > 0 && <span className="text-xs text-muted-foreground"> ({goal.completedLate} late)</span>}</TableCell>
           <TableCell className="text-right tabular-nums">{goal.atRisk}</TableCell>
           <TableCell className="text-right tabular-nums">{goal.overdue}</TableCell></TableRow>)}</TableBody></Table></CardContent></Card>}
-    {creating && <CreateGoal onClose={() => setCreating(false)} onCreated={id => { setCreating(false); refresh(); navigate(`${base}/${id}`) }} />}
+    {creating && <CreateGoal onClose={() => setCreating(false)} onCreated={id => { if (!alive.current) return; setCreating(false); refresh(); navigate(`${base}/${id}`) }} />}
   </div>
 }
 
@@ -109,7 +128,8 @@ const PAGE_SIZE = 100
 /** Keyed by goal id so every piece of state (dialogs, drawer, selection, page, notices) starts fresh for each goal. */
 export function WorkspaceGoalDetail() {
   const { goalId = '' } = useParams()
-  return <GoalDetailView key={goalId} routeGoalId={goalId} />
+  const identity = useIdentity()
+  return <GoalDetailView key={`${identity}|${goalId}`} routeGoalId={goalId} />
 }
 
 function GoalDetailView({ routeGoalId }: { routeGoalId: string }) {
@@ -117,8 +137,7 @@ function GoalDetailView({ routeGoalId }: { routeGoalId: string }) {
   const navigate = useNavigate()
   const [offset, setOffset] = useState(0)
   const { data, error, loading, refresh } = useAdminLoad(() => adminGoalsApi.detail(routeGoalId, offset), [routeGoalId, offset])
-  const alive = useRef(true)
-  useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
+  const alive = useAlive()
   const [selected, setSelected] = useState<Set<string>>(new Set()), [extendingMany, setExtendingMany] = useState<null | 'selected' | 'everyone'>(null)
   const [notice, setNotice] = useState(''), [actionError, setActionError] = useState(''), [busy, setBusy] = useState(false)
   const [dialog, setDialog] = useState<null | 'edit' | 'duplicate' | 'assign' | 'delete' | 'archive'>(null)
@@ -191,8 +210,8 @@ function GoalDetailView({ routeGoalId }: { routeGoalId: string }) {
       locked={g.locked} readOnly={archived} submitLabel="Save changes" onOpenChange={next => { if (!next) setDialog(null) }}
       onSubmit={async value => { await adminGoalsApi.update(goalId, value); if (!alive.current) return; setNotice('Goal updated. Results are being recalculated.'); refresh() }} />}
     {dialog === 'duplicate' && <DatePrompt title="Duplicate goal" description="Creates a copy with no learners. You then assign it to a new audience." label="Due date for the copy" confirm="Duplicate" initial={g.dueDate}
-      onClose={() => setDialog(null)} onConfirm={async due => { const copy = await adminGoalsApi.duplicate(goalId, due); navigate(`${list}/${copy.id}`) }} />}
-    {dialog === 'assign' && <AssignMore onClose={() => setDialog(null)} onAssign={async audience => { const r = await adminGoalsApi.assign(goalId, audience); setNotice(`${r.assigned} new ${r.assigned === 1 ? 'learner' : 'learners'} assigned.`); refresh() }} />}
+      onClose={() => setDialog(null)} onConfirm={async due => { const copy = await adminGoalsApi.duplicate(goalId, due); if (alive.current) navigate(`${list}/${copy.id}`) }} />}
+    {dialog === 'assign' && <AssignMore onClose={() => setDialog(null)} onAssign={async audience => { const r = await adminGoalsApi.assign(goalId, audience); if (!alive.current) return; setNotice(`${r.assigned} new ${r.assigned === 1 ? 'learner' : 'learners'} assigned.`); refresh() }} />}
     {extending && <DatePrompt title={`Extend due date for ${extending.name || extending.email}`} description={`Only this learner's due date changes. It must be later than the goal's due date (${formatGoalDate(g.dueDate)}) and later than any current extension.`}
       label="New due date" confirm="Extend" initial={extending.effectiveDueDate} onClose={() => setExtending(null)}
       onConfirm={async due => { await adminGoalsApi.extend(goalId, [extending.assignmentId], due); if (alive.current) { setNotice('Due date extended.'); refresh() } }} />}

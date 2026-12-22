@@ -158,6 +158,71 @@ describe('admin goal detail identity', () => {
   })
 })
 
+describe('pending continuations after leaving the goal', () => {
+  it('a Duplicate reply for goal A does not navigate away from goal B', async () => {
+    const copy = deferred<{ id: string }>()
+    api.detail.mockImplementation((id: string) => Promise.resolve(detail(id, `Goal ${id}`)))
+    api.duplicate.mockReturnValue(copy.promise)
+    const user = userEvent.setup()
+    render(<Harness initial="/w/org/admin/goals/A" />)
+    await user.click(await screen.findByRole('button', { name: /duplicate/i }))
+    await user.click(within(await screen.findByRole('dialog')).getByRole('button', { name: /^duplicate$/i }))
+    await waitFor(() => expect(api.duplicate).toHaveBeenCalledWith('A', expect.any(String)))
+    fireEvent.click(screen.getByText('go-to-B'))
+    expect(await screen.findByRole('heading', { name: 'Goal B' })).toBeTruthy()
+    await act(async () => { copy.resolve({ id: 'COPY' }) })
+    expect(screen.getByRole('heading', { name: 'Goal B' })).toBeTruthy()                       // still on B, not yanked to the copy
+    expect(api.detail).not.toHaveBeenCalledWith('COPY', expect.anything())
+  })
+
+  it('normal success: Duplicate opens the copy', async () => {
+    api.detail.mockImplementation((id: string) => Promise.resolve(detail(id, `Goal ${id}`)))
+    api.duplicate.mockResolvedValue({ id: 'B' })
+    const user = userEvent.setup()
+    render(<Harness initial="/w/org/admin/goals/A" />)
+    await user.click(await screen.findByRole('button', { name: /duplicate/i }))
+    await user.click(within(await screen.findByRole('dialog')).getByRole('button', { name: /^duplicate$/i }))
+    expect(await screen.findByRole('heading', { name: 'Goal B' })).toBeTruthy()
+  })
+
+  it('a create reply does not open the new goal after the admin left the Goals list', async () => {
+    const made = deferred<{ id: string; assigned: number }>()
+    api.list.mockResolvedValue([])
+    api.preview.mockResolvedValue({ count: 3 })
+    api.create.mockReturnValue(made.promise)
+    api.detail.mockImplementation((id: string) => Promise.resolve(detail(id, `Goal ${id}`)))
+    const user = userEvent.setup()
+    function Leave() { const navigate = useNavigate(); return <button onClick={() => navigate('/w/org/admin/goals/B')}>leave</button> }
+    render(<MemoryRouter initialEntries={['/w/org/admin/goals']}><Leave /><Routes>
+      <Route path="/w/org/admin/goals" element={<WorkspaceGoals />} /><Route path="/w/org/admin/goals/:goalId" element={<WorkspaceGoalDetail />} /></Routes></MemoryRouter>)
+    await user.click(await screen.findByRole('button', { name: /new goal/i }))
+    await user.type(await screen.findByLabelText('Goal name'), 'Slow create')
+    await user.click(screen.getByRole('button', { name: /next: choose learners/i }))
+    await user.click(await screen.findByRole('button', { name: /create goal/i }))
+    await waitFor(() => expect(api.create).toHaveBeenCalled())
+    fireEvent.click(screen.getByText('leave'))
+    expect(await screen.findByRole('heading', { name: 'Goal B' })).toBeTruthy()
+    await act(async () => { made.resolve({ id: 'NEW', assigned: 3 }) })
+    expect(screen.getByRole('heading', { name: 'Goal B' })).toBeTruthy()
+  })
+
+  it('an Assign reply for goal A does not write a notice onto goal B', async () => {
+    const done = deferred<{ assigned: number }>()
+    api.detail.mockImplementation((id: string) => Promise.resolve(detail(id, `Goal ${id}`)))
+    api.preview.mockResolvedValue({ count: 2 })
+    api.assign.mockReturnValue(done.promise)
+    const user = userEvent.setup()
+    render(<Harness initial="/w/org/admin/goals/A" />)
+    await user.click(await screen.findByRole('button', { name: /assign more/i }))
+    await user.click(within(await screen.findByRole('dialog')).getByRole('button', { name: /^assign$/i }))
+    await waitFor(() => expect(api.assign).toHaveBeenCalled())
+    fireEvent.click(screen.getByText('go-to-B'))
+    expect(await screen.findByRole('heading', { name: 'Goal B' })).toBeTruthy()
+    await act(async () => { done.resolve({ assigned: 2 }) })
+    expect(screen.queryByText(/newly assigned|new learners? assigned|2 new/i)).toBeNull()
+  })
+})
+
 describe('admin completion table paging', () => {
   it('shows a total and pages through learners beyond the first page', async () => {
     const page1 = detail('A', 'Big goal', { totalRows: 250 })
