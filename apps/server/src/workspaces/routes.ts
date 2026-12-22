@@ -21,6 +21,7 @@ import * as analytics from './analytics'
 import * as plans from './analyticsPlans'
 import { workspaceFieldFilters } from './fieldFilters'
 import { workspaceExport, type ExportReport } from './exports'
+import { registerAdminGoalRoutes } from '../goals/adminRoutes'
 
 export const workspaceRouter = Router()
 export const platformWorkspacesRouter = Router()
@@ -91,6 +92,7 @@ workspaceRouter.get('/current/sessions/:sessionId/transcript', scoped((tx, scope
 workspaceRouter.get('/current/sessions/:sessionId/recordings/:recordingId/stream', streamWorkspaceRecording)
 workspaceRouter.get('/current', scoped((tx, scope) => service.workspaceSnapshot(tx, scope)))
 workspaceRouter.get('/current/members', scoped((tx, scope, req) => service.listWorkspaceMembers(tx, scope, req.query)))
+registerAdminGoalRoutes(workspaceRouter)
 workspaceRouter.get('/current/admin/field-filters', scoped((_tx, scope) => Promise.resolve(workspaceFieldFilters(scope))))
 for (const [path, report] of [
   ['/current/members/export.xlsx', 'users'],

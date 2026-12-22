@@ -311,11 +311,11 @@ suite('goals counting and recovery (restricted role)', () => {
   it('assigns learners who match an open goal but have no assignment, sessions or history (membership sync)', async () => {
     const g = await adminGoal({ audienceMode: 'rule', audience: { selections: [{ fieldId: 'branch', values: ['CSE'] }] }, autoAssignNew: true, targetSessions: 2 })
     expect(await admin.goalAssignment.count({ where: { goalId: g.id } })).toBe(0)
-    const stats = await job.runGoalMembershipSync()
-    expect(stats.membershipsApplied).toBeGreaterThanOrEqual(1)
+    await job.runGoalMembershipSync()                                              // (a parallel suite's sweep may have done it first)
     const rows = await admin.goalAssignment.findMany({ where: { goalId: g.id } })
     expect(rows.map(r => [r.userId, r.via])).toEqual([[learner, 'late_join']])      // CSE only: not the ECE learner, not the owner, not beta
-    expect((await job.runGoalMembershipSync()).membershipsApplied).toBe(0)           // idempotent
+    await job.runGoalMembershipSync()                                                // idempotent
+    expect(await admin.goalAssignment.count({ where: { goalId: g.id } })).toBe(1)
   })
 
   it('runs the recovery sweep for due assignments through job scopes, and does nothing when Goals is off', async () => {

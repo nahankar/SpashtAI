@@ -125,6 +125,7 @@ import { startDeliveryAlignmentWorker } from './lib/deliveryAlignmentWorker'
 import { startAudioEnrichmentRetryWorker } from './analytics/audioEnrichment'
 import { startSessionInactivityWorker } from './lib/sessionInactivityWorker'
 import { startGoalJobs } from './goals/job'
+import { goalsRouter } from './goals/routes'
 
 const app = express()
 // Cloudflare → Nginx → Express; required for rate limiting and client IP
@@ -228,6 +229,7 @@ app.use('/api/events', requireAuth, eventsRouter)
 // Protected: user feedback
 app.use('/api/feedback', requireAuth, feedbackRouter)
 app.use('/api/coach', requireAuth, requireWorkspaceProduct('coach'), coachRouter)
+app.use('/api/goals', goalsRouter)
 // Session-level chat ("Ask AI Coach about this session"). Flag-gated inside the
 // router (session_chat, disabled by default); ownership-checked per request.
 app.use('/api/session-chat', requireAuth, sessionChatRouter)
