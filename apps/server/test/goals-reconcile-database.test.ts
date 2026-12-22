@@ -339,8 +339,9 @@ suite('goals counting and recovery (restricted role)', () => {
     // Member-level override: a learner denied Goals in their own scope is skipped even when the workspace is entitled.
     await admin.workspaceMemberFeature.create({ data: { workspaceId: alpha, memberId: members[`${alpha}:${learner}`], feature: 'goals', allowed: false } })
     await asScope(manager(), () => db.goalAssignment.update({ where: { id: a.id }, data: { reconcileGen: { increment: 1 } } }))
-    const denied = await job.runGoalReconciliationSweep()
-    expect(denied.assignments).toBe(0)
+    await job.runGoalReconciliationSweep()
+    const skipped = await assignmentRow(a.id)
+    expect(skipped.reconcileGen).toBeGreaterThan(skipped.reconciledGen)               // still due: the denied member was not processed
     await admin.workspaceMemberFeature.deleteMany({ where: { workspaceId: alpha, memberId: members[`${alpha}:${learner}`] } })
   })
 
