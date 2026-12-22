@@ -1,5 +1,10 @@
 # Mandatory production release regression
 
+For shared execution across Codex, Copilot and other worktrees, use the
+[common test coordinator](../test-coordinator/README.md). It queues the commands below without changing
+this checkout's mandatory policy or deployment gate. Existing unmanaged runs finish unchanged; a startup
+hold prevents new work from competing with them. Focused job completion never authorizes a release.
+
 Every production application release needs a signed pass for its **full commit SHA and Git tree**.
 `infra/ec2/deploy.sh` refuses a missing, invalid, stale (24 hours), wrong-commit or incomplete report
 before installing dependencies, changing configuration, running migrations, publishing files or reloading processes.
@@ -56,8 +61,12 @@ through the administrator when runner access changes.
 ## Test and deploy one exact commit
 
 1. Commit all source and documentation changes, then start the isolated app from that clean commit.
-2. Run `npm run regression:test -- --config /private/release-runner/config.json` with local browser/network
-   access. Required stages are sequential, bounded and cannot be selected or waived. Raw stage logs remain
+2. Submit with `npm run regression:test -- --config /private/release-runner/config.json` (optionally
+   `--public-key /private/trusted-public-key.pem`; default `~/.spashtai-release/public-key.pem`). This queues
+   the exact clean candidate; submission success does **not** mean tests passed. Follow the returned job
+   through the common coordinator and explicitly start its worker when operator holds may safely release.
+   The worker runs this checkout's canonical `run.mjs` with local browser/network access.
+   Required stages are sequential, bounded and cannot be selected or waived. Raw stage logs remain
    owner-only in ignored `.release-regression/runs/`; voice evidence is in ignored tool `runs/`.
 3. A failure writes an **unsigned** blocked report and exits nonzero. Diagnose it; do not manufacture a pass.
    Source changes require a new commit and a complete new run. Successful runs alone write `release-pass.json`.

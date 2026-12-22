@@ -1,0 +1,45 @@
+{
+  "folders": [{ "name": "SpashtAI common testing", "path": "../.." }],
+  "tasks": {
+    "version": "2.0.0",
+    "tasks": [
+      {
+        "label": "SpashtAI: View common test queue",
+        "type": "process", "command": "node",
+        "args": ["${env:HOME}/.spashtai-testing/spasht-test.mjs", "status", "--markdown"],
+        "problemMatcher": []
+      },
+      {
+        "label": "SpashtAI: Submit complete release regression",
+        "type": "process", "command": "node",
+        "args": ["${env:HOME}/.spashtai-testing/spasht-test.mjs", "submit", "--root", "${input:target}", "--config", "${input:config}", "--public-key", "${input:publicKey}", "--owner", "Copilot-VSCode"],
+        "problemMatcher": []
+      },
+      {
+        "label": "SpashtAI: Submit focused checks (not a release pass)",
+        "type": "process", "command": "node",
+        "args": ["${env:HOME}/.spashtai-testing/spasht-test.mjs", "submit", "--profile", "focused", "--root", "${input:target}", "--plan", "${input:plan}", "--owner", "Copilot-VSCode"],
+        "problemMatcher": []
+      },
+      {
+        "label": "SpashtAI: Follow a queued or running test",
+        "type": "process", "command": "node",
+        "args": ["${env:HOME}/.spashtai-testing/spasht-test.mjs", "follow", "--job", "${input:job}", "--seconds", "3600"],
+        "problemMatcher": []
+      },
+      {
+        "label": "SpashtAI: Start common queue worker (respects holds)",
+        "type": "process", "command": "node",
+        "args": ["${env:HOME}/.spashtai-testing/spasht-test.mjs", "work", "--watch"],
+        "problemMatcher": [], "presentation": { "panel": "dedicated", "reveal": "always" }
+      }
+    ],
+    "inputs": [
+      { "id": "target", "type": "promptString", "description": "Absolute path of the exact clean checkout to test" },
+      { "id": "config", "type": "promptString", "description": "Absolute path of the private release config (600)" },
+      { "id": "publicKey", "type": "promptString", "description": "Absolute path of the trusted public verification key outside the checkout" },
+      { "id": "plan", "type": "promptString", "description": "Absolute path of the reviewed private focused plan (600)" },
+      { "id": "job", "type": "promptString", "description": "Job ID from the common queue" }
+    ]
+  }
+}
