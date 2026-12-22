@@ -18,9 +18,10 @@ import { prisma } from '../src/lib/prisma'
 import { signToken, signWorkspaceToken } from '../src/lib/jwt'
 import { bindWorkspaceRequest } from '../src/workspaces/requestScope'
 import { withWorkspaceAccess } from '../src/workspaces/context'
+import { requireFeature } from '../src/lib/featureFlags'
 import { runWithDataScope } from '../src/lib/dataScope'
 import { requireAuth } from '../src/middleware/auth'
-import { guardInterviewSession } from '../src/middleware/interviewSessionAccess'
+import { guardInterviewSession, requireSessionFeature } from '../src/middleware/interviewSessionAccess'
 import { listSessions, getSession, deleteSession } from '../src/routes/sessions'
 import { getSessionMetrics, getSessionTranscript } from '../src/routes/metrics'
 import { getSessionTurns } from '../src/routes/turns'
@@ -30,9 +31,10 @@ const tag = `review_${randomUUID().replaceAll('-', '')}`
 let seq = 0
 let oldFlag: Awaited<ReturnType<typeof admin.platformFeatureFlag.findUnique>>
 const app = express(); app.use(express.json(), bindWorkspaceRequest, requireAuth, guardInterviewSession)
-app.get('/sessions', listSessions); app.get('/sessions/:id', getSession); app.delete('/sessions/:id', deleteSession)
+app.get('/sessions', listSessions); app.get('/sessions/:id', requireSessionFeature(), getSession); app.delete('/sessions/:id', deleteSession)
 app.get('/sessions/:sessionId/metrics', getSessionMetrics); app.get('/sessions/:sessionId/transcript', getSessionTranscript)
 app.get('/sessions/:sessionId/turns', getSessionTurns); app.post('/sessions/:sessionId/recording/ticket', createSessionRecordingTicket)
+app.post('/sessions', requireFeature('elevate'), (_req, res) => res.sendStatus(204))
 async function fixture() {
   const suffix = `${tag}_${seq++}`
   const makeUser = (name: string) => admin.user.create({ data: { email: `${suffix}_${name}@example.invalid`, emailVerified: true } })
@@ -92,10 +94,11 @@ describe.skipIf(!config.url)('tenant Elevate manager review (restricted database
   await admin.workspaceMember.update({ where: { id:f.m.id }, data: { role:'ADMIN',state:'SUSPENDED' } })
   expect((await request(app).get('/sessions').set(h)).status).toBe(404)
  })
- it('does not grant manager review when Elevate is disabled in the tenant', async () => {
+ it('retains read-only historical manager review when Elevate is disabled but forbids new practice', async () => {
   const f=await fixture(), s=await seed(f)
   await admin.workspaceFeature.update({where:{workspaceId_feature:{workspaceId:f.workspace.id,feature:'elevate'}},data:{enabled:false}})
-  expect((await request(app).get(`/sessions/${s.session.id}`).set(headers(f.owner,f.ownerToken))).status).toBe(404)
+  expect((await request(app).get(`/sessions/${s.session.id}`).set(headers(f.owner,f.ownerToken))).status).toBe(200)
+  expect((await request(app).post('/sessions').set(headers(f.owner,f.ownerToken))).status).toBe(403)
  })
  it('keeps aggregate reports private and prevents writes to another learner through inherited child visibility', async () => {
   const f=await fixture(), s=await seed(f)

@@ -6,7 +6,7 @@ Base: `8e438a3`. No production changes or real invitations are part of this work
 ## Agreed product contract
 
 - Before accepting organization enrollment, an identity can use Personal. Accepted organization enrollment
-  permanently makes that email tenant-only, with access to its organization memberships. Personal requires
+  makes that email tenant-only while an accepted organization membership remains. Personal requires
   a different email. Existing Personal records and workspace rows are retained but unavailable to that identity.
 - Existing root product routes remain Personal. `/w/:slug` selects an organization, never grants access.
 - Tenant-only login goes to workspace selection; an organization entry retains its relative path through
@@ -16,7 +16,7 @@ Base: `8e438a3`. No production changes or real invitations are part of this work
   member permissions and limits. Platform disable and membership suspension always win.
 - Personal activity is never moved or exposed when an organization membership is created or accepted.
 - A suspended/deleted organization membership does not remove the identity or retained Personal history,
-  and does not restore Personal access. Pending invitations alone do not convert the identity.
+  and suspension does not restore Personal access. Removing the final accepted organization membership restores Personal access. Pending invitations alone do not convert the identity.
 - Workspace sessions are tab-local; no shared browser "current tenant" variable.
 
 ## Delivery boundaries
@@ -97,8 +97,10 @@ access to Personal history. Both public invitation acceptance and direct members
 
 Deploy the migration and regenerate Prisma before releasing the API/web. Existing accepted tenant members
 will lose Personal access when the new API is released; preserve the normal database backup before rollout.
-The restriction survives membership suspension/removal and is not reset by Google, emailed codes, password
-login or public signup. No application endpoint grants Personal access again.
+The restriction survives suspension and is not reset by Google, emailed codes, password login or public signup.
+As of the recovery migration, removing the last accepted organization membership restores Personal access atomically.
+Other accepted memberships (including suspended ones) preserve the restriction. The migration also repairs
+previously stranded accounts and audits each restoration; retained history is never moved between workspaces.
 
 The API guard reads current account state, including for old identity tokens and media query tokens.
 Personal workspace entry and existing Personal workspace tokens are also rejected. Existing Personal

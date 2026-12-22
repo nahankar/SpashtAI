@@ -436,9 +436,9 @@
     ]
   },
   "x-account-policy": {
-    "enrollment": "Accepted organization membership permanently converts the email to tenant-only access, including accounts with previous Personal history. Pending invitations and platform invitations alone do not convert.",
-    "history": "Previous Personal records remain stored and unavailable to this identity. They are not copied into the tenant. A different email is required for Personal access.",
-    "revocation": "Membership suspension/removal does not restore Personal. Old Personal HTTP/media tokens and Personal workspace tokens are rejected; Personal WebSocket grants are rechecked for each event.",
+    "enrollment": "Accepted organization membership restricts the email to organization access while any accepted organization membership remains, including suspended memberships. Removing the last accepted membership restores Personal access. Pending invitations and platform invitations alone do not convert.",
+    "history": "Previous Personal records remain stored and unavailable to this identity. They are not copied into the tenant. A different email is required for Personal access while an accepted organization membership remains.",
+    "revocation": "Membership suspension does not restore Personal. Removing the last accepted organization membership restores Personal access; other accepted memberships retain the restriction. Old Personal HTTP/media tokens and Personal workspace tokens are rejected; Personal WebSocket grants are rechecked for each event.",
     "migration": "Apply 20261105130000_tenant_only_accounts after 20261105120000_email_signin_codes before releasing the new API."
   }
 }

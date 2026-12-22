@@ -33,5 +33,18 @@ class PrepareInterviewExerciseTests(unittest.TestCase):
         self.assertEqual(instructions.count("INTERVIEW JOURNEY DATA"), 1)
 
 
+class GuidedPracticeFlowTests(unittest.TestCase):
+    def test_clarity_practice_guards_incomplete_answers_and_closes_after_final_round(self):
+        instructions = get_exercise_instructions("clarity")
+
+        self.assertIn(
+            "Do not assess or praise an exercise the learner has not actually completed.",
+            instructions,
+        )
+        self.assertIn("ask at most one reflection question", instructions)
+        self.assertIn("after the final round, move directly to WRAP-UP", instructions)
+        self.assertIn("today's practice is complete", instructions)
+
+
 if __name__ == "__main__":
     unittest.main()

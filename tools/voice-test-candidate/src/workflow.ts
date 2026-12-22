@@ -27,7 +27,7 @@ Options
                           (default VTC_MANUAL_AUTH_FILE or .auth/manual-<host>_<port>.json)
   --experience both|interview|elevate   default scenario set (both)
   --scenario <id>         run only these scenarios (repeatable); see 'npm run vtc -- scenarios'
-  --max-minutes <n>       conversation bound per scenario (0.1–20, default 8; manual-interview 12)
+  --max-minutes <n>       conversation bound per scenario (0.1–20, default 8; manual Interview and Elevate 12)
   --verify-timeout <s>    result wait per scenario (1–600, default 120)
   --run-timeout <min>     whole-scenario bound passed to the run (1–120, default derived)
   --api-log/--agent-log   the running processes' log files (sanitized tails are saved)
@@ -68,6 +68,11 @@ export interface WorkflowSettings {
   command: string; target: string; api: string; livekit: string; workspace?: string; auth: string; manualAuth: string
   output: string; scenarios: string[]; maxMinutes?: number; verifyTimeout: number; runTimeout?: number
   allowProduction: boolean; logs: { api?: string; agent?: string }; appSource?: string; channel?: string
+}
+
+export function defaultMaxMinutes(scenario: string): number {
+  const definition = getScenario(scenario)
+  return definition.experience === 'elevate' || definition.interviewMode === 'manual' ? 12 : 8
 }
 
 /** Validates everything before any network access. Throws with an actionable message. */
@@ -200,7 +205,7 @@ function saveLogs(s: WorkflowSettings, dir: string, starts: Record<string, numbe
 }
 
 function child(s: WorkflowSettings, scenario: string, dir: string): Promise<number> {
-  const maxMinutes = s.maxMinutes ?? (getScenario(scenario).interviewMode === 'manual' ? 12 : 8)
+  const maxMinutes = s.maxMinutes ?? defaultMaxMinutes(scenario)
   const args = ['--import', 'tsx', 'src/cli.ts', 'run', '--target', s.target, '--auth-file', authFor(s, scenario),
     '--api-url', s.api, '--livekit-url', s.livekit, '--scenario', scenario, '--output', dir, '--max-minutes', String(maxMinutes),
     '--verify-timeout', String(s.verifyTimeout), '--close-unfinished']

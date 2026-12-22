@@ -286,7 +286,9 @@ suite('organization admin reports and AI Analytics', () => {
       await admin.workspace.delete({ where: { id: cap.id } })
       await admin.user.deleteMany({ where: { id: { in: capIds } } })
     }
-  }, 60000)
+  // Includes creating/removing 10,000 accepted identities and several real XLSX
+  // exports. This is a functional row-cap check, not a 60-second performance SLA.
+  }, 120000)
 
   it('groups activity by the organization calendar day and never counts Personal or other organizations', async () => {
     const daily = await api.get(`/api/workspaces/current/admin/activity/daily?${range}`).set(token(alpha, 'admin'))

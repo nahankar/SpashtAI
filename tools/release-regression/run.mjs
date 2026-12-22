@@ -80,15 +80,13 @@ try {
   for (const context of ['personal', 'organization']) {
     const scope = c.voice[context];
     const evidence = path.join(tool, 'runs', `release-${commit}-${context}-${Date.now()}`);
-    const args = ['run', 'test:voice', '--', '--target', c.voice.target, '--api-url', c.voice.api, '--livekit-url', c.voice.livekit,
-      '--app-source', root, '--api-log', c.voice.apiLog, '--agent-log', c.voice.agentLog,
-      '--auth-file', scope.authFile, '--manual-auth-file', scope.manualAuthFile, '--output', evidence,
-      ...policy.scenarios.flatMap(s => ['--scenario', s]), ...(context === 'organization' ? ['--workspace', scope.slug] : [])];
-    await stage(`voice-${context}`, npm, args, tool, () => {
+    const args = ['tools/release-regression/voice-matrix.mjs', '--config', path.resolve(values.config), '--context', context, '--output', evidence];
+    await stage(`voice-${context}`, process.execPath, args, root, () => {
       const files = walk(evidence), workflows = files.filter(f => path.basename(f) === 'workflow.json');
-      if (workflows.length !== 1) throw Error('Missing or duplicate voice workflow');
-      const w = json(workflows[0]);
-      if (w.command !== 'test' || w.outcome !== 'passed' || w.results.length !== policy.scenarios.length || w.results.some(r => r.exit !== 0)) throw Error('Voice workflow did not pass');
+      if (workflows.length !== policy.scenarios.length) throw Error('Missing or duplicate voice workflow');
+      const outcomes = workflows.map(json);
+      if (outcomes.some(w => w.command !== 'test' || w.outcome !== 'passed' || w.results.length !== 1 || w.results[0].exit !== 0) ||
+          new Set(outcomes.map(w => w.results[0].scenario)).size !== policy.scenarios.length) throw Error('Voice workflow did not pass');
       const reportFiles = files.filter(f => path.basename(f) === 'report.json');
       for (const file of reportFiles) {
         const runFiles = files.filter(f => f.startsWith(path.dirname(file) + path.sep));

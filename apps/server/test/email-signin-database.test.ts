@@ -274,7 +274,7 @@ describe.skipIf(!config.url)('email sign-in and invitation codes (isolated Postg
   })
   it('accepts organization enrollment with a restricted role and keeps the invited workspace role separate', async () => {
     const email = addr(), { token, row } = await invite(email)
-    const workspace = await admin.workspace.create({ data: { kind: 'ORGANIZATION', name: 'Email code test', slug: `${tag}-workspace` } })
+    const workspace = await admin.workspace.create({ data: { kind: 'ORGANIZATION', name: 'Email code test', slug: `${tag}-workspace`, enrollmentSettings: { fields: [{ id: 'team', type: 'text', label: 'Team', required: true, options: [] }] } } })
     await admin.workspaceMember.create({ data: { workspaceId: workspace.id, userId: row.invitedById, role: 'OWNER', state: 'ACTIVE', acceptedAt: new Date() } })
     await admin.userInvitation.delete({ where: { id: row.id } })
     await admin.userInvitation.create({ data: { id: row.id, email, invitedById: row.invitedById, tokenHash: row.tokenHash, expiresAt: row.expiresAt, workspaceId: workspace.id, proposedRole: 'OWNER', enrollmentFields: [{ id: 'team', type: 'text', label: 'Team', required: true, options: [] }] } })
@@ -365,7 +365,11 @@ describe.skipIf(!config.url)('email sign-in and invitation codes (isolated Postg
     expect((await listMyWorkspaces(user.id))).toEqual([])
     expect((await request(app).get('/api/replay').set('Authorization', `Bearer ${oldToken}`)).status).toBe(403)
     await admin.workspaceMember.delete({ where: { id: member.id } })
-    expect((await admin.user.findUniqueOrThrow({ where: { id: user.id } })).tenantOnly).toBe(true)
+    expect((await admin.user.findUniqueOrThrow({ where: { id: user.id } })).tenantOnly).toBe(false)
+    const restored = await request(app).post('/api/auth/google').send({ credential: email })
+    expect(restored.status, restored.text).toBe(200)
+    expect(restored.body.user).toMatchObject({ id: user.id, tenantOnly: false })
+    expect((await request(app).get(`/sessions/${history.id}`).set('Authorization', `Bearer ${restored.body.token}`)).status).toBe(200)
   })
 
   it('converts direct pending membership acceptance and leaves ordinary Personal accounts unchanged', async () => {

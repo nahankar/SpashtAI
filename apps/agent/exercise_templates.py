@@ -578,6 +578,10 @@ def get_exercise_instructions(
         "Follow the general flow but adapt naturally based on the conversation.",
         "If the user wants to explore something related, go with it — then gently steer back.",
         "Your tone should feel like a real coach, not a quiz master reading from a checklist.",
+        "This is a finite sequence, not an open-ended conversation. Do not assess or praise "
+        "an exercise the learner has not actually completed. If they say they are ready, ask "
+        "how to begin, or otherwise do not perform the requested task, briefly restate the "
+        "current prompt and invite them to do it.",
         "",
     ]
 
@@ -791,8 +795,10 @@ def get_exercise_instructions(
         for focus in round_data["coaching_focus"]:
             lines.append(f"  - {focus}")
         lines.append(
-            "Discuss the feedback conversationally — ask what they noticed, "
-            "what felt different. Then transition to the next round naturally."
+            "Give brief feedback and ask at most one reflection question about what they "
+            "noticed or what felt different. After they answer, move to the next round; "
+            "after the final round, move directly to WRAP-UP. Never repeat a reflection "
+            "question for the same round."
         )
         lines.append("")
 
@@ -802,7 +808,9 @@ def get_exercise_instructions(
     lines.append(
         "End with a brief conversational assessment: "
         "what improved during the session, one thing to keep practicing, "
-        "and genuine encouragement. Keep it natural, like a coach after a good workout."
+        "and genuine encouragement. Keep it natural, like a coach after a good workout. "
+        "Clearly tell the learner that today's practice is complete, then stop; do not ask "
+        "another question or start another exercise."
     )
     lines.append("")
     lines.append("CRITICAL — LONG-ANSWER TURN-TAKING (60–90 second user monologues):")

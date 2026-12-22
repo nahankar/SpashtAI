@@ -6,13 +6,20 @@ const DEFAULT_SIGNUPS_PAUSED_MESSAGE =
 export async function ensurePlatformSettings() {
   const existing = await prisma.platformSettings.findUnique({ where: { id: 'default' } })
   if (!existing) {
-    await prisma.platformSettings.create({
-      data: {
-        id: 'default',
-        signupsPaused: false,
-        signupsPausedMessage: DEFAULT_SIGNUPS_PAUSED_MESSAGE,
-      },
-    })
+    try {
+      await prisma.platformSettings.create({
+        data: {
+          id: 'default',
+          signupsPaused: false,
+          signupsPausedMessage: DEFAULT_SIGNUPS_PAUSED_MESSAGE,
+        },
+      })
+    } catch (error) {
+      // Concurrent first sign-ins can both observe an empty settings table.
+      // Accept only a race won by another creator of this same singleton.
+      if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'P2002' ||
+          !await prisma.platformSettings.findUnique({ where: { id: 'default' } })) throw error
+    }
   }
 }
 

@@ -12,6 +12,7 @@
     "VTC_TTS_PROVIDER": "macos-say"
   },
   "voice": {
+    "fixtureDatabaseUrl": "postgresql://postgres@127.0.0.1:55446/spashtai_regression_voice",
     "target": "http://localhost:5173",
     "api": "http://localhost:4000",
     "livekit": "ws://localhost:7960",

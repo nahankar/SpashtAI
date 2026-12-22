@@ -1,5 +1,10 @@
 # Mandatory production release regression
 
+For shared execution across Codex, Copilot and other worktrees, use the
+[common test coordinator](../test-coordinator/README.md). It queues the commands below without changing
+this checkout's mandatory policy or deployment gate. Existing unmanaged runs finish unchanged; a startup
+hold prevents new work from competing with them. Focused job completion never authorizes a release.
+
 Every production application release needs a signed pass for its **full commit SHA and Git tree**.
 `infra/ec2/deploy.sh` refuses a missing, invalid, stale (24 hours), wrong-commit or incomplete report
 before installing dependencies, changing configuration, running migrations, publishing files or reloading processes.
@@ -37,7 +42,14 @@ The voice application needs a **separate** disposable database, local LiveKit, a
 started from this checkout after selecting the release commit. Do not use root development kill scripts
 when other worktrees are active. Provision fictional automatic and manual learners, a ready organization
 workspace, enabled products and question bank; authenticate through the normal login/picker UI.
+Use separate Personal and organization accounts: joining an organization restricts Personal access.
 The automatic learner must exercise automatic Interview and the manual learner manual controls.
+Organization manual/automatic mode is currently controlled by the global `interview_conversation` flag.
+The release fixture controller switches that flag between scenarios in an explicitly named isolated
+`spashtai_regression_*` local database with a workspace named `Release regression lab`, then restores it
+in `finally`. It cannot point at production. The candidate itself never changes flags; all five cases
+remain mandatory. Supply `voice.fixtureDatabaseUrl` using the fixture administrator, while the running
+application uses a separate restricted runtime role.
 Keep these accounts, cookies, provider credentials, logs and recordings private.
 
 The signing key is an Ed25519 private key, mode 600, outside the repository. Protect access to the runner
@@ -49,8 +61,12 @@ through the administrator when runner access changes.
 ## Test and deploy one exact commit
 
 1. Commit all source and documentation changes, then start the isolated app from that clean commit.
-2. Run `npm run regression:test -- --config /private/release-runner/config.json` with local browser/network
-   access. Required stages are sequential, bounded and cannot be selected or waived. Raw stage logs remain
+2. Submit with `npm run regression:test -- --config /private/release-runner/config.json` (optionally
+   `--public-key /private/trusted-public-key.pem`; default `~/.spashtai-release/public-key.pem`). This queues
+   the exact clean candidate; submission success does **not** mean tests passed. Follow the returned job
+   through the common coordinator and explicitly start its worker when operator holds may safely release.
+   The worker runs this checkout's canonical `run.mjs` with local browser/network access.
+   Required stages are sequential, bounded and cannot be selected or waived. Raw stage logs remain
    owner-only in ignored `.release-regression/runs/`; voice evidence is in ignored tool `runs/`.
 3. A failure writes an **unsigned** blocked report and exits nonzero. Diagnose it; do not manufacture a pass.
    Source changes require a new commit and a complete new run. Successful runs alone write `release-pass.json`.

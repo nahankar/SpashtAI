@@ -12,6 +12,10 @@ vi.mock('../src/lib/prisma', async () => {
 })
 const delivery = vi.hoisted(() => ({ sendEmail: vi.fn().mockResolvedValue({ sent: true }) }))
 vi.mock('../src/lib/email', () => ({ sendEmail: delivery.sendEmail }))
+// This suite verifies invitation boundaries, not public postal-service uptime.
+vi.mock('../src/lib/pincode', async original => ({ ...await original<object>(),
+  resolvePincodeLocation: async () => ({ city: 'Bengaluru', state: 'Karnataka', country: 'India' }),
+}))
 const state = vi.hoisted(() => ({ paused: false }))
 vi.mock('../src/lib/platformSettings', () => ({
   getPlatformSettings: async () => ({ googleSignInEnabled: true, emailCodeSignInEnabled: true }), areSignupsPaused: async () => state.paused, getSignupsPausedMessage: async () => 'Signups paused', areRewardPointsEnabled: async () => false }))

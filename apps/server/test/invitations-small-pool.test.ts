@@ -23,6 +23,7 @@ vi.mock('../src/lib/google-auth', () => ({
 }))
 import { prisma } from '../src/lib/prisma'
 import { signInWithGoogleUser } from '../src/lib/googleSignIn'
+import { getPlatformSettings } from '../src/lib/platformSettings'
 import { capturedInvitationEmails, createInvitation } from '../src/lib/invitations'
 import invitationsRouter from '../src/routes/invitations'
 
@@ -45,6 +46,17 @@ describe.skipIf(!testDb.url)('Google sign-in and invitation acceptance with a on
 
   it('control: a global-client query nested in a transaction cannot get a connection', async () => {
     await expect(prisma.$transaction(async () => { await prisma.platformSettings.findFirst() })).rejects.toThrow()
+  })
+  it('initializes settings safely for concurrent first sign-ins', async () => {
+    const saved = await prisma.platformSettings.findUnique({ where: { id: 'default' } })
+    await prisma.platformSettings.deleteMany({ where: { id: 'default' } })
+    try {
+      const settings = await Promise.all(Array.from({ length: 6 }, () => getPlatformSettings()))
+      expect(settings.every(s => s.id === 'default')).toBe(true)
+      expect(await prisma.platformSettings.count({ where: { id: 'default' } })).toBe(1)
+    } finally {
+      if (saved) await prisma.platformSettings.update({ where: { id: 'default' }, data: saved })
+    }
   })
 
   it('completes concurrent new signups, same-address signups and an acceptance without nested acquisition', async () => {

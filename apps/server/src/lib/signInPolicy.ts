@@ -44,6 +44,7 @@ export async function assertAccountSignIn(email: string, method: SignInMethod, s
     const memberships = await withWorkspaceActor(user.id, tx => tx.workspaceMember.findMany({
       where: { userId: user.id, state: { in: ['ACTIVE', 'INVITED'] }, workspace: { kind: 'ORGANIZATION', state: 'ACTIVE' } }, include: { workspace: true },
     }))
+    if (!memberships.length) throw new WorkspaceError(403, 'ORGANIZATION_ACCESS_UNAVAILABLE', 'Your organization access is unavailable or suspended. Contact your workspace administrator.')
     if (memberships.some(m => method === 'invitation' || methodsFor(m.workspace)[method])) return
     throw new WorkspaceError(403, 'SIGN_IN_METHOD_DISABLED', 'Use a sign-in method enabled by your organization.')
   }

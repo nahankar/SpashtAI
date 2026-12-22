@@ -34,7 +34,7 @@ describe.skipIf(!db.url)('recording acknowledgment across signup paths', () => {
     const email = await request(app).post('/auth/register').send({ email: `${tag}-email@example.invalid`, password: 'Test-password-1', firstName: 'Ack', lastName: 'Email',
       phone: '9876543210', dateOfBirth: '1990-01-01', gender: 'FEMALE', pincode: '411001', acceptedTerms: true })
     google.verify.mockResolvedValue({ googleId: `${tag}-g`, email: `${tag}-google@example.invalid`, emailVerified: true, firstName: 'Ack', lastName: 'Google', avatar: null })
-    const viaGoogle = await request(app).post('/auth/google').send({ credential: 'test-credential' })
+    const viaGoogle = await request(app).post('/auth/google').send({ credential: 'test-credential', phone: '9876543211', dateOfBirth: '1990-01-01', gender: 'FEMALE', pincode: '411001', acceptedTerms: true })
     expect(email.body.error, 'email signup').toBeUndefined()
     const users = await prisma.user.findMany({ where: { email: { startsWith: tag } }, select: { id: true, email: true } })
     created.push(...users.map(u => u.id))
