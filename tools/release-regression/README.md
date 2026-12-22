@@ -20,6 +20,8 @@ the currently enforced AWS guardrail permissions without opening a learner sessi
 An incomplete/error/guardrail-blocked response, wrong identity, SSH failure, missing proof or stale final
 check blocks signing. Both nonce-bound proofs are covered by the signed release report and policy digest.
 This is a live permissions check, not a promise that AWS configuration cannot change after verification.
+The canonical deployment script repeats the instance-role check locally at its existing signed-report
+verification boundaries, so post-test IAM drift blocks deployment rather than silently publishing.
 
 Set private `productionRoleCheck.sshKey` (mode 600 or 400). The production host must already have a trusted
 SSH host key in the runner's known_hosts. No StrictHostKeyChecking bypass, alternate role, static AWS key,
@@ -97,6 +99,21 @@ For initial installation, update only these release-control/tooling files on the
 migrating or restarting the application, and provision the public trust key. This activates the guard while
 leaving the currently running application intact. The next application deployment must carry its own pass.
 Older checkouts without this script must not be used to deploy.
+
+### Advancing the trusted server from policy version 1 to version 2
+
+The old verifier correctly rejects a new policy digest. After the complete new-policy run passes, fetch
+the exact tested main commit on EC2 without changing its checkout. Extract **only** its `verify.mjs`,
+`gate.mjs`, `policy.mjs` and `production-role.mjs` into a private temporary verification directory using
+`git show FULL_SHA:path`; never accept a key or verifier from the report itself. Run that exact-commit
+verifier with the fixed `/opt/spashtai-release-gate/public-key.pem`, signed pass, expected full SHA and
+`--root /opt/spashtai`. This checks the new mandatory production-role evidence as well as every old stage.
+Stop if verification, clean-source/overlay checks, main SHA, backup or active-session safeguards fail.
+With no live sessions, preserve overlays and a validated private database backup, fast-forward the checkout
+to that already-verified commit, then invoke its canonical `infra/ec2/deploy.sh` with the same report and
+commit. Do not build, migrate, publish or reload outside that script. The script verifies everything again
+and runs the new local instance-role probe before deployment. Do not weaken the old verifier, change the
+trusted key, suppress a stage or reuse an earlier policy's report to perform this one-time control upgrade.
 
 `npm run regression:gate-tests` tests the gate without starting voice sessions or touching production.
 `npm run regression:verify -- --report <file> --key <public-key> --commit <full-sha> --root <checkout>`

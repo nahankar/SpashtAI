@@ -37,10 +37,19 @@ export function checkProductionRole(config, commit, nonce = randomUUID()) {
   return validateProductionRoleEvidence(JSON.parse(output), { commit, nonce });
 }
 
+export function checkLocalProductionRole(commit, nonce = randomUUID()) {
+  if (!/^[a-f0-9]{40}$/.test(commit || '')) throw Error('Full release commit is required');
+  const request = Buffer.from(JSON.stringify({ target: policy.productionRole, commit, nonce })).toString('base64');
+  const output = execFileSync(policy.productionRole.python, [fileURLToPath(new URL('./production-role-probe.py', import.meta.url)), request],
+    { encoding: 'utf8', timeout: 75_000, stdio: ['ignore', 'pipe', 'pipe'] });
+  return validateProductionRoleEvidence(JSON.parse(output), { commit, nonce });
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   try {
-    const { values } = parseArgs({ options: { config: { type: 'string' }, commit: { type: 'string' }, nonce: { type: 'string' } } });
-    const config = JSON.parse(readFileSync(values.config, 'utf8'));
-    console.log(JSON.stringify(checkProductionRole(config, values.commit, values.nonce)));
+    const { values } = parseArgs({ options: { config: { type: 'string' }, commit: { type: 'string' }, nonce: { type: 'string' }, local: { type: 'boolean' } } });
+    const proof = values.local ? checkLocalProductionRole(values.commit, values.nonce)
+      : checkProductionRole(JSON.parse(readFileSync(values.config, 'utf8')), values.commit, values.nonce);
+    console.log(JSON.stringify(proof));
   } catch { console.error('Production-role permission check BLOCKED: verify production SSH and EC2-role Bedrock/guardrail access'); process.exitCode = 1; }
 }
