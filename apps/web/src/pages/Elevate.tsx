@@ -862,7 +862,7 @@ export function Elevate() {
         if (isReadOnlySession(session, user?.id)) {
           // Admins viewing another user's session never join its live room.
           console.log('📊 Viewing completed session:', viewSessionId)
-          if (!workspace || session.userId === user?.id) void markCoachHomeResultSeen('elevate', viewSessionId).catch((error) =>
+          if (!workspace && session.userId === user?.id) void markCoachHomeResultSeen('elevate', viewSessionId).catch((error) =>
             console.warn('mark Coach Home Elevate result seen', error),
           )
           setIsCompletedSessionView(true)

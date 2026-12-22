@@ -5,9 +5,15 @@ import { redact } from '../src/redact.js'
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { confirmedExit } from '../src/workflow.js'
+import { confirmedExit, defaultMaxMinutes } from '../src/workflow.js'
 
 describe('workflow safety', () => {
+  it('keeps bounded voice sessions long enough for manual Interview and Elevate completion', () => {
+    expect(defaultMaxMinutes('confident-interview')).toBe(8)
+    expect(defaultMaxMinutes('manual-interview')).toBe(12)
+    expect(defaultMaxMinutes('elevate-learner')).toBe(12)
+  })
+
   it('records exit 0 as passed only when that scenario wrote a passed report', () => {
     const dir = mkdtempSync(join(tmpdir(), 'vtc-confirm-'))
     const since = Date.now() - 1000
