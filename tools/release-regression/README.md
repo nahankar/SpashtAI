@@ -12,6 +12,19 @@ Neither `SKIP_GIT_PULL`, `SKIP_HEALTH_WAIT` nor an invented skip-regression flag
 
 ## Required checks
 
+The suite also requires **production-role Bedrock checks before the builds and after the voice matrix**.
+The exact-commit Python probe is streamed over host-key-verified SSH to the policy-pinned production EC2
+instance. It uses IMDSv2 instance-profile credentials directly (never developer/test credentials), checks
+the expected role and instance, and requests one tiny synthetic Nova Lite streaming response. This exercises
+the currently enforced AWS guardrail permissions without opening a learner session or exposing credentials.
+An incomplete/error/guardrail-blocked response, wrong identity, SSH failure, missing proof or stale final
+check blocks signing. Both nonce-bound proofs are covered by the signed release report and policy digest.
+This is a live permissions check, not a promise that AWS configuration cannot change after verification.
+
+Set private `productionRoleCheck.sshKey` (mode 600 or 400). The production host must already have a trusted
+SSH host key in the runner's known_hosts. No StrictHostKeyChecking bypass, alternate role, static AWS key,
+policy disabling or skip flag substitutes for this stage. Keep the tiny synthetic provider usage bounded.
+
 The fixed policy in `policy.mjs` requires gate self-tests; server build; web typecheck and build;
 the complete server test suite including isolated database tests; web tests; agent tests;
 voice-tool typecheck and tests; and **five real browser/audio scenarios in each of Personal and an

@@ -1,6 +1,7 @@
 {
   "python": "/absolute/release-checkout/apps/agent/.venv312/bin/python",
   "signingKey": "/private/release-runner/signing-key.pem",
+  "productionRoleCheck": { "sshKey": "/private/release-runner/production-ssh.pem" },
   "env": {
     "BANK_TEST_DATABASE_URL": "postgresql://postgres@127.0.0.1:55441/simple_bank",
     "WORKSPACE_TEST_DATABASE_URL": "postgresql://postgres@127.0.0.1:55443/postgres",

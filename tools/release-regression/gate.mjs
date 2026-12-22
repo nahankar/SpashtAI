@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { policy } from './policy.mjs';
+import { validateProductionRoleEvidence } from './production-role.mjs';
 
 export const sha256 = data => createHash('sha256').update(data).digest('hex');
 export const policyDigest = sha256(JSON.stringify(policy));
@@ -78,6 +79,11 @@ export function validatePayload(p, commit, now = Date.now()) {
     const stage = p.stages.find(s => s.id === id);
     if (!stage || stage.status !== 'passed' || stage.exit !== 0 || !/^[a-f0-9]{64}$/.test(stage.evidenceDigest ?? ''))
       throw Error(`Release stage did not pass: ${id}`);
+    if (id.startsWith('production-role-permissions')) {
+      validateProductionRoleEvidence(stage.productionRole, { commit, nonce: stage.challenge, now: end,
+        maxAgeMs: id.endsWith('-final') ? 120_000 : end - start + 60_000 });
+      if (Date.parse(stage.productionRole.checkedAt) < start - 60_000) throw Error('Production role check predates this release run');
+    }
     if (id.startsWith('voice-') && ['voice-personal', 'voice-organization'].includes(id)) {
       const cases = stage.scenarios;
       if (!Array.isArray(cases) || cases.length !== policy.scenarios.length || new Set(cases.map(c => c.scenario)).size !== policy.scenarios.length ||

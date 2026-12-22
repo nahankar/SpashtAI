@@ -52,6 +52,7 @@ from text_sanitize import (
     strip_internal_blocks,
 )
 from voice_backends import VoiceBackendConfig, apply_turn_detection_update, build_session, metadata_label
+from session_errors import attach_session_error_reporting
 from hush_audio import HushRuntime, prepare_hush_audio
 from backend_profiles import BackendProfile, SttMode, profile_for
 from elevate_live_words import LiveWordEvidenceCollector
@@ -2005,6 +2006,7 @@ async def entrypoint(ctx: JobContext):
             logger.warning("⚠️ Failed to publish resolved Hush status: %s", metadata_error)
 
         logger.info("✅ AgentSession created with transcript support")
+        attach_session_error_reporting(session, ctx.room)
 
         async def _suppress_premature_coach_speech(assistant_text: str) -> None:
             try:

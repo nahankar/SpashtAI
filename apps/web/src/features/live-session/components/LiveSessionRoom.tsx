@@ -1,4 +1,4 @@
-import type { RefObject, ReactNode } from 'react'
+import { useEffect, useState, type RefObject, type ReactNode } from 'react'
 import { LiveKitRoom, RoomAudioRenderer, StartAudio } from '@livekit/components-react'
 import '@livekit/components-styles'
 import { AUDIO_CAPTURE } from '@/lib/audioCapture'
@@ -12,6 +12,7 @@ import type { ChatMessage } from '../types'
 import { LiveRoomStatus, type RoomStatusOverride } from './LiveRoomStatus'
 import { LiveKitConversation } from './LiveKitConversation'
 import { InRoomControls } from './InRoomControls'
+import type { SessionFailure } from '../sessionFailure'
 export interface LiveSessionRoomProps {
   controls?: ReactNode
   statusOverride?: RoomStatusOverride
@@ -30,6 +31,8 @@ export interface LiveSessionRoomProps {
   continueInNewSegmentAfterPauseFailure: () => Promise<void>
 }
 export function LiveSessionRoom({ controls, statusOverride, token, url, sessionId, segmentId, roomName, recorderRef, isPausing, pauseAudioFailure, isSessionPaused, isLeaving, assistantState, handleDisconnected, handleNewMessage, setAssistantState, handleConversationRestart, onTurnMetrics, updateMetrics, handleLeave, showMetrics, setShowMetrics, handlePause, exportFlags, canDiscardPreparePractice, isPrepare, handleDiscard, retryPauseUpload, pauseWithoutReplayAudio, continueInNewSegmentAfterPauseFailure }: LiveSessionRoomProps) {
+  const [sessionError, setSessionError] = useState<SessionFailure | null>(null)
+  useEffect(() => { setSessionError(null) }, [sessionId, roomName])
   return (
                 <LiveKitRoom
                   token={token}
@@ -48,7 +51,7 @@ export function LiveSessionRoom({ controls, statusOverride, token, url, sessionI
                     segmentId={segmentId}
                   />
                   <StartAudio label="Click to enable coach audio" />
-                  <LiveRoomStatus override={statusOverride} isPaused={isSessionPaused} assistantState={assistantState} />
+                  <LiveRoomStatus error={sessionError} override={statusOverride} isPaused={isSessionPaused} assistantState={assistantState} />
                   <LiveKitConversation
                     key={roomName}
                     sessionId={sessionId}
@@ -58,6 +61,7 @@ export function LiveSessionRoom({ controls, statusOverride, token, url, sessionI
                     onRestart={handleConversationRestart}
                     onTurnMetrics={onTurnMetrics}
                     onMetricsUpdate={updateMetrics}
+                    onSessionError={setSessionError}
                   />
                   {controls ?? <div className="flex flex-wrap items-center gap-2 py-2">
                     <Button onClick={handleLeave}>Leave</Button>

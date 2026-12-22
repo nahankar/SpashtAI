@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef } from 'react'
 import { useConnectionState, useRoomContext, useVoiceAssistant } from '@livekit/components-react'
-import { RoomEvent, type RemoteParticipant } from 'livekit-client'
+import { ParticipantKind, RoomEvent, type RemoteParticipant } from 'livekit-client'
 import type { LiveMetricsUpdate } from '@/hooks/useSessionMetrics'
 import type { TurnMetrics } from '@/components/session/UserTurnMetrics'
 import { stripThinkingBlocks } from '@/lib/stripThinking'
 import type { ChatMessage } from '../types'
 import { liveSessionApi } from '../browser'
+import { parseSessionFailure, type SessionFailure } from '../sessionFailure'
 const { saveSessionData } = liveSessionApi
 export function LiveKitConversation({
   sessionId,
@@ -15,6 +16,7 @@ export function LiveKitConversation({
   onRestart,
   onMetricsUpdate,
   onTurnMetrics,
+  onSessionError,
 }: {
   sessionId: string | null
   isSessionPaused: boolean
@@ -23,6 +25,7 @@ export function LiveKitConversation({
   onRestart: () => void
   onMetricsUpdate: (metrics: LiveMetricsUpdate) => void
   onTurnMetrics?: (text: string, metrics: TurnMetrics, turnIndex?: number) => void
+  onSessionError?: (error: SessionFailure | null) => void
 }) {
   const connectionState = useConnectionState()
   const room = useRoomContext()
@@ -172,7 +175,12 @@ export function LiveKitConversation({
 
         case 'lk.control':
           try {
-            const parsed = JSON.parse(text) as { type?: string; text?: string }
+            const parsed = JSON.parse(text) as { type?: string; text?: string; code?: string }
+            if (parsed.type === 'session_error') {
+              const failure = parseSessionFailure(parsed)
+              if (failure && participant?.kind === ParticipantKind.AGENT) onSessionError?.(failure)
+              break
+            }
             if (parsed?.type === 'session_state' && parsed.text) {
               const stateText = parsed.text.toLowerCase()
               let state: 'restarting' | 'ready' | 'recovering' | 'unknown' = 'unknown'
@@ -219,6 +227,7 @@ export function LiveKitConversation({
                 : new Date().toISOString()
 
               if (content) {
+                if (participant?.kind === ParticipantKind.AGENT) onSessionError?.(null)
                 // Reuse the live-streamed bubble's id so the authoritative
                 // final REPLACES the streaming partial in place rather than
                 // creating a second identical bubble. The live coach text is
@@ -304,7 +313,7 @@ export function LiveKitConversation({
     return () => {
       room.off(RoomEvent.DataReceived, handleData)
     }
-  }, [room, connectionState, processPayload, onStateChange, onRestart, onMetricsUpdate, onTurnMetrics, sessionId, isSessionPaused])
+  }, [room, connectionState, processPayload, onStateChange, onRestart, onMetricsUpdate, onTurnMetrics, onSessionError, sessionId, isSessionPaused])
 
   // Remove duplicate - handled by first useEffect above
   // This second useEffect was causing messages to be missed!

@@ -12,7 +12,13 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../.
 const commit = 'a'.repeat(40), tree = 'b'.repeat(40), digest = 'c'.repeat(64);
 const pair = () => generateKeyPairSync('ed25519', { privateKeyEncoding: { format: 'pem', type: 'pkcs8' }, publicKeyEncoding: { format: 'pem', type: 'spki' } });
 const keys = pair();
-function payload() { return { schema: 1, commit, tree, policyDigest, outcome: 'passed', startedAt: new Date(Date.now() - 1000).toISOString(), finishedAt: new Date().toISOString(), stages: policy.stages.map(id => ({ id, status: 'passed', exit: 0, evidenceDigest: digest, ...(['voice-personal', 'voice-organization'].includes(id) ? { scenarios: policy.scenarios.map(scenario => ({ scenario, passed: 15 })) } : {}) })) }; }
+function payload() { return { schema: 1, commit, tree, policyDigest, outcome: 'passed', startedAt: new Date(Date.now() - 1000).toISOString(), finishedAt: new Date().toISOString(), stages: policy.stages.map(id => ({ id, status: 'passed', exit: 0, evidenceDigest: digest, ...(['voice-personal', 'voice-organization'].includes(id) ? { scenarios: policy.scenarios.map(scenario => ({ scenario, passed: 15 })) } : {}), ...(id.startsWith('production-role-permissions') ? roleEvidence() : {}) })) }; }
+function roleEvidence() {
+ const t=policy.productionRole,challenge='12345678-1234-4234-8234-123456789abc';
+ return {challenge,productionRole:{schema:1,outcome:'passed',credentialSource:'ec2-instance-profile',commit,nonce:challenge,
+ roleArn:t.roleArn,callerArn:`arn:aws:sts::${t.roleArn.split(':')[4]}:assumed-role/${t.roleArn.split('/').at(-1)}/${t.instanceId}`,
+ instanceId:t.instanceId,region:t.region,model:t.model,streamedResponseReceived:true,stopReason:'end_turn',requestId:'synthetic-unit-test',checkedAt:new Date().toISOString()}};
+}
 test('valid signature is bound to full commit and current policy', () => { const p = payload(); assert.deepEqual(verifyReport(signReport(p, keys.privateKey), keys.publicKey, commit), p); });
 for (const [name, change] of [
   ['different release commit', p => p.commit = 'd'.repeat(40)], ['different coverage policy', p => p.policyDigest = digest],
@@ -22,9 +28,9 @@ for (const [name, change] of [
   ['nonzero exit', p => p.stages[0].exit = 1], ['failed stage', p => p.stages[0].status = 'failed'],
   ['pending stage', p => p.stages[0].status = 'pending'], ['skipped stage', p => p.stages[0].status = 'skipped'],
   ['inconclusive stage', p => p.stages[0].status = 'inconclusive'], ['no evidence', p => delete p.stages[0].evidenceDigest],
-  ['missing voice scenario', p => p.stages.at(-1).scenarios.pop()],
-  ['duplicate voice scenario', p => p.stages.at(-1).scenarios[1] = p.stages.at(-1).scenarios[0]],
-  ['zero voice assertions', p => p.stages.at(-1).scenarios[0].passed = 0], ['preflight only', p => p.outcome = 'preflight-ready'],
+  ['missing voice scenario', p => p.stages.find(s=>s.id==='voice-organization').scenarios.pop()],
+  ['duplicate voice scenario', p => {const s=p.stages.find(s=>s.id==='voice-organization');s.scenarios[1]=s.scenarios[0]}],
+  ['zero voice assertions', p => p.stages.find(s=>s.id==='voice-organization').scenarios[0].passed = 0], ['preflight only', p => p.outcome = 'preflight-ready'],
 ]) test(`blocks ${name}`, () => { const p = payload(); change(p); assert.throws(() => validatePayload(p, commit)); });
 test('rejects tampering and an untrusted signing key', () => {
   const e = signReport(payload(), keys.privateKey);
@@ -53,6 +59,7 @@ test('clean checkout and signed tree verification detect local or commit changes
     git('init', '-q'); git('config', 'user.email', 'test@example.invalid'); git('config', 'user.name', 'Gate Test');
     writeFileSync(path.join(dir, 'source'), 'one'); git('add', '.'); git('commit', '-qm', 'fixture'); assertClean(dir);
     const p = payload(); p.commit = git('rev-parse', 'HEAD'); p.tree = git('rev-parse', 'HEAD^{tree}');
+    p.stages.filter(s=>s.productionRole).forEach(s=>s.productionRole.commit=p.commit);
     const evidence = mkdtempSync(path.join(os.tmpdir(), 'release-proof-'));
     try {
       const file = path.join(evidence, 'pass.json'), key = path.join(evidence, 'key.pem');
@@ -86,3 +93,11 @@ for(const [name,change] of [
  ['duplicate check',r=>r.checks.push(r.checks[0])],['wrong source checkout',r=>r.application[0].sourceDir=root],
  ['unfinished session',r=>r.finish.ended=false],['missing playback',r=>r.checks=r.checks.filter(c=>c.name!=='saved_recording_plays_in_browser')],
 ]) test(`voice blocks ${name}`,()=>{const r=voice();change(r);assert.throws(()=>validateVoice(r,voiceOptions));});
+
+for(const [name,change] of [
+ ['missing proof',s=>delete s.productionRole],['test credentials',s=>s.productionRole.credentialSource='environment'],
+ ['different role',s=>s.productionRole.roleArn='arn:aws:iam::000000000000:role/test'],
+ ['wrong commit',s=>s.productionRole.commit='f'.repeat(40)],['replayed nonce',s=>s.productionRole.nonce='wrong'],
+ ['partial response',s=>s.productionRole.stopReason='max_tokens'],['no streamed reply',s=>s.productionRole.streamedResponseReceived=false],
+ ['stale final permission check',s=>s.productionRole.checkedAt=new Date(Date.now()-180000).toISOString()],
+])test(`production role gate blocks ${name}`,()=>{const p=payload();change(p.stages.at(-1));assert.throws(()=>validatePayload(p,commit));});
