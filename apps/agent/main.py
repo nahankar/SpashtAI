@@ -46,7 +46,11 @@ from livekit.plugins import aws
 from exercise_templates import get_exercise_instructions, get_prepare_journey_instructions
 from monologue_guard import MONOLOGUE_FOCUS_AREAS, MonologueGuard
 from echo_guard import is_likely_echo, record_assistant_speech
-from text_sanitize import StreamingThinkingStripper, is_thinking_only, strip_thinking_blocks
+from text_sanitize import (
+    StreamingInternalBlockStripper,
+    is_internal_only,
+    strip_internal_blocks,
+)
 from voice_backends import VoiceBackendConfig, apply_turn_detection_update, build_session, metadata_label
 from hush_audio import HushRuntime, prepare_hush_audio
 from backend_profiles import BackendProfile, SttMode, profile_for
@@ -570,9 +574,9 @@ class CoachingAgent(Agent):
             greeting_parts.append(f"This session is titled '{self._session_name}'.")
         return " ".join(greeting_parts)
 
-    def _strip_thinking_stream(self, text_stream, *, flush_sentinel: bool = False):
-        """Filter an async text stream, dropping <thinking> blocks before TTS/transcripts."""
-        stripper = StreamingThinkingStripper()
+    def _strip_internal_stream(self, text_stream, *, flush_sentinel: bool = False):
+        """Filter internal markup from an async text stream before TTS/transcripts."""
+        stripper = StreamingInternalBlockStripper()
 
         async def _filtered():
             async for chunk in text_stream:
@@ -582,7 +586,7 @@ class CoachingAgent(Agent):
                         yield cleaned
                 else:
                     text_val = getattr(chunk, "text", None) or str(chunk)
-                    cleaned = strip_thinking_blocks(text_val)
+                    cleaned = stripper.feed(text_val)
                     if cleaned:
                         yield cleaned
             tail = stripper.flush()
@@ -592,14 +596,14 @@ class CoachingAgent(Agent):
         return _filtered()
 
     def tts_node(self, text, model_settings: ModelSettings):
-        """Strip <thinking> before Polly/Kokoro — transcription_node runs too late for audio."""
+        """Strip internal markup before Polly/Kokoro and aligned transcripts."""
         return Agent.default.tts_node(
-            self, self._strip_thinking_stream(text), model_settings
+            self, self._strip_internal_stream(text), model_settings
         )
 
     def transcription_node(self, text, model_settings: ModelSettings):
-        """Strip <thinking> blocks from aligned coach transcripts."""
-        stripper = StreamingThinkingStripper()
+        """Strip internal markup from aligned coach transcripts."""
+        stripper = StreamingInternalBlockStripper()
 
         async def _filtered():
             async for delta in Agent.default.transcription_node(self, text, model_settings):
@@ -609,7 +613,7 @@ class CoachingAgent(Agent):
                         yield cleaned
                 else:
                     text_val = getattr(delta, "text", None) or str(delta)
-                    cleaned = strip_thinking_blocks(text_val)
+                    cleaned = stripper.feed(text_val)
                     if cleaned:
                         yield cleaned
             tail = stripper.flush()
@@ -2166,10 +2170,10 @@ async def entrypoint(ctx: JobContext):
 
                 if role == "assistant":
                     raw_content = content
-                    content = strip_thinking_blocks(content)
-                    if is_thinking_only(raw_content):
+                    content = strip_internal_blocks(content)
+                    if is_internal_only(raw_content):
                         asyncio.create_task(_suppress_premature_coach_speech(raw_content))
-                        logger.debug("⏭️ Suppressed thinking-only coach utterance")
+                        logger.debug("⏭️ Suppressed internal-only coach utterance")
                         return
 
                 if role == "user" and is_likely_echo(content, agent._assistant_speech_history):
