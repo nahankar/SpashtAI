@@ -47,7 +47,7 @@ export function GoalsPanel({ onStart, timeZone }: { onStart: (goal: GoalCard) =>
       <div className="mt-3 grid gap-3 md:grid-cols-2">{done.map(goal => <GoalCardView key={goal.assignmentId} goal={goal} onStart={onStart} onDelete={goal.source === 'self' ? () => setRemoving(goal) : undefined} />)}</div></details>}
 
     {dialog && <GoalDialog key={dialog.mode === 'edit' ? dialog.goal.goalId : 'new'} open title={dialog.mode === 'new' ? 'New goal' : 'Edit goal'}
-      description={dialog.mode === 'new' ? 'A personal practice goal. Sessions you track in Progress Pulse count toward it.' : 'You can edit a goal until its first session counts.'}
+      description={dialog.mode === 'new' ? 'A personal practice goal. Sessions you track in Progress Pulse count toward it.' : 'After a session counts you can still change the name, description and a later due date.'}
       initial={dialog.mode === 'new' ? emptyCriteria(timeZone) : toInput(dialog.goal)} locked={dialog.mode === 'edit' && dialog.goal.locked}
       submitLabel={dialog.mode === 'new' ? 'Create goal' : 'Save changes'} onOpenChange={next => { if (!next) setDialog(null) }}
       onSubmit={value => mutate(async () => { if (dialog.mode === 'new') await createGoal(value); else await updateGoal(dialog.goal.goalId, value) })} />}

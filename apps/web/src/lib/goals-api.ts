@@ -5,7 +5,7 @@ export type GoalSource = 'self' | 'admin'
 export type GoalStatus = 'suspended' | 'completed' | 'completed_late' | 'closed' | 'overdue' | 'at_risk' | 'in_progress' | 'not_started'
 export type CreditReason =
   | 'counted' | 'not_eligible' | 'not_ended' | 'discarded' | 'skipped' | 'not_tracked' | 'before_assignment' | 'focus_differs'
-  | 'too_short' | 'pending_analysis' | 'no_overall_score' | 'no_skill_score' | 'pacing_unmeasurable' | 'below_threshold' | 'removed'
+  | 'too_short' | 'pending_analysis' | 'no_overall_score' | 'no_skill_score' | 'pacing_unmeasurable' | 'below_threshold' | 'removed' | 'goal_archived'
 
 export interface GoalCard {
   assignmentId: string

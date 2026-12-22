@@ -14,4 +14,3 @@ export function validateCriteria(value: GoalCriteriaInput): string {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value.dueDate)) return 'Choose a due date.'
   return ''
 }
-

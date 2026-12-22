@@ -26,6 +26,7 @@ export const REASON_TEXT: Record<CreditReason, string> = {
   no_overall_score: 'The overall score is not available yet.',
   no_skill_score: 'The focus skill score is not available for this session.',
   pacing_unmeasurable: 'Your speaking pace could not be measured in this session.',
+  goal_archived: 'This goal is archived, so no new sessions count toward it.',
   below_threshold: 'The score was below the goal\'s threshold.',
 }
 

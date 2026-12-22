@@ -6,6 +6,8 @@ const BASE = '/api/workspaces/current/admin/goals'
 export type AudienceInput =
   | { mode: 'everyone' }
   | { mode: 'rule'; selections: Array<{ fieldId: string; values: string[] }> }
+  | { mode: 'individual'; userIds: string[] }
+export interface LearnerHit { userId: string; email: string; name: string }
 
 export interface AdminGoalRow {
   id: string; title: string; description: string | null; focusArea: string | null; targetSessions: number; minMinutes: number | null
@@ -19,6 +21,8 @@ export interface CompletionRow {
 export interface GoalDetail {
   goal: AdminGoalRow & { audience: { selections?: Array<{ fieldId: string; values: string[] }> }; criteriaVersion: number }
   removed: number
+  /** live (non-removed) learners on the goal, for paging */
+  totalRows: number
   removedLearners: Array<{ assignmentId: string; userId: string; name: string; email: string; removedAt: string }>
   rows: CompletionRow[]
 }
@@ -37,7 +41,9 @@ export const adminGoalsApi = {
   assign: (id: string, audience: AudienceInput) => workspaceCall<{ assigned: number }>(`${BASE}/${encodeURIComponent(id)}/assign`, 'POST', audience),
   recalculate: (id: string) => workspaceCall<{ queued: number }>(`${BASE}/${encodeURIComponent(id)}/recalculate`, 'POST'),
   sessions: (id: string, assignmentId: string) => workspaceCall<{ sessions: CountedSession[] }>(`${BASE}/${encodeURIComponent(id)}/assignments/${encodeURIComponent(assignmentId)}/sessions`),
-  extend: (id: string, assignmentId: string, dueDate: string) => workspaceCall<{ ok: true }>(`${BASE}/${encodeURIComponent(id)}/assignments/${encodeURIComponent(assignmentId)}/extend`, 'POST', { dueDate }),
+  /** One or many learners (up to 500 per call). */
+  extend: (id: string, assignmentIds: string[], dueDate: string) => workspaceCall<{ extended: number }>(`${BASE}/${encodeURIComponent(id)}/extend`, 'POST', { assignmentIds, dueDate }),
+  searchLearners: (q: string) => workspaceCall<{ items: LearnerHit[] }>(`${BASE}/learners?q=${encodeURIComponent(q)}`).then(r => r.items),
   removeLearner: (id: string, assignmentId: string) => workspaceCall<{ ok: true }>(`${BASE}/${encodeURIComponent(id)}/assignments/${encodeURIComponent(assignmentId)}/remove`, 'POST'),
   readdLearner: (id: string, assignmentId: string) => workspaceCall<{ ok: true }>(`${BASE}/${encodeURIComponent(id)}/assignments/${encodeURIComponent(assignmentId)}/readd`, 'POST'),
   exportPath: (id: string) => `${BASE}/${encodeURIComponent(id)}/export.xlsx`,

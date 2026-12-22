@@ -21,3 +21,7 @@ export function classifyGoalsError(error: unknown): GoalsState {
 }
 
 export const identityKey = (userId: string | undefined, workspaceId: string | undefined): string => `${userId ?? 'anonymous'}|${workspaceId ?? 'personal'}`
+
+/** Generic form of `visibleState` for any held result: data kept for another identity or resource is never returned. */
+export const visibleHeld = <H extends { key: string }>(held: H, currentKey: string): H | { key: string; data?: undefined; error: string } =>
+  (held.key === currentKey ? held : { key: currentKey, error: '' })

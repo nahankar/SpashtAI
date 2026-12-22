@@ -81,3 +81,14 @@ Admin (`/api/workspaces/current/admin/goals`, workspace token, Owner/Admin): `GE
 2. Ship the code. Until the flag opens, no hook queries Goals and no job runs.
 3. Enable in order: the global flag (visible, enabled, audience selected users), then one workspace's `goals` entitlement and setting, then (Personal only) individual grants. Enabling any workspace (for example KLSVDIT) is a separate authorised step.
 4. Rollback: switch the global flag off (immediate kill switch; data is kept). The migration is additive and needs no rollback for the code to be reverted; dropping the three tables is a deliberate data-loss step and must not be part of a routine rollback.
+
+## Review round 1 changes (rules added or clarified)
+- **Self-goal contract.** The browser sends `timeZone` on create; the server accepts it for self goals only (strict schema). A shared fixture (`apps/server/test/fixtures/goals-self-goal-contract.json`) is asserted by both the web client test and the server HTTP contract test.
+- **Admin audience.** Everyone, a field rule, or chosen learners (search by name or email, up to 500 per assignment). Automatic assignment is not offered for chosen learners.
+- **Completion table.** Paged 100 at a time in a stable order with a total; the UI shows "x–y of N". "Assigned" excludes suspended learners (they are shown in their own count).
+- **Deadlines.** Per-learner and bulk extension (`POST …/goals/:id/extend`, 1–500 assignments), and "Extend for everyone" moves the goal's own due date later. Due dates only move later.
+- **Edit after the first counted session.** Name, description and a later due date stay editable; focus area, sessions, minutes and score are locked. Archived goals are read-only.
+- **Audit.** Content-free `workspaceAudit` events: goal_created/updated/archived/restored/deleted/duplicated/assigned/recalculated/due_extended/learner_removed/learner_readded.
+- **Archived goals.** A session that would qualify shows "goal archived", not "pending analysis".
+- **Recovery.** Full verification also removes credits whose session focus no longer matches the goal. The 15-minute sweep is fair: assignments that fail or are denied are moved to the back of the queue so they cannot use up the per-run cap.
+- **Web identity.** Admin pages key loaded data by person, workspace, goal and page; anything else is masked immediately and late responses are dropped. Actions always use the id of the goal on screen.
