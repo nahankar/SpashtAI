@@ -5,6 +5,7 @@ import type { WorkspaceTokenPayload } from '../lib/jwt'
 import { attachSignupLocation, validateProfileFields } from '../lib/profile'
 import { enrollmentNameKey, enrollmentFieldsSchema, readEnrollmentSettings, validateEnrollmentResponses } from './enrollment'
 import { WorkspaceError } from './contracts'
+import { goalsApplyMembership } from '../goals/hooks'
 import { requireWorkspaceManager, withLockedWorkspaceAccess, withWorkspaceAccess, type WorkspaceTx, type establishWorkspace } from './context'
 
 type Scope = Awaited<ReturnType<typeof establishWorkspace>>
@@ -64,6 +65,8 @@ export async function updateWorkspaceMemberProfile(claims: WorkspaceTokenPayload
     await tx.workspaceAudit.create({ data: { workspaceId: scope.workspace.id, actorUserId: scope.member.userId,
       action: 'member_profile_updated', subjectId: target.id, metadata: { userId: target.userId,
         fields: ['firstName', 'lastName', 'phone', 'dateOfBirth', 'gender', 'pincode'], enrollmentFieldIds: Object.keys(responses) } } })
+    // Goals: new answers may now match an open rule audience (never re-adds a removed learner). Failure never blocks the edit.
+    if (target.state === 'ACTIVE' && target.role === 'LEARNER') await goalsApplyMembership(tx, scope.workspace.id, target.userId, 'rule')
     return readProfile(tx, scope, memberId)
   })
 }

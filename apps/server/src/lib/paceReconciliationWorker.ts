@@ -1,4 +1,5 @@
 import { prisma } from './prisma'
+import { goalsAfterSessionChange } from '../goals/hooks'
 import { Prisma } from '@prisma/client'
 import { randomUUID } from 'crypto'
 import {
@@ -181,6 +182,7 @@ export async function processPaceReconciliation(sessionId: string): Promise<bool
 
   try {
     const reconciled = await reconcileEndedSessionPace(sessionId, leaseId)
+    if (reconciled) await goalsAfterSessionChange(sessionId, { source: 'pace_reconciliation' })
     const job = await prisma.session.findUnique({
       where: { id: sessionId },
       select: { paceReconciliationAttempts: true },

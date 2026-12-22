@@ -10,6 +10,7 @@ import { awardSessionActivePoints } from './points'
 import { runSessionAnalysis } from '../routes/analytics'
 import { recordProductEvent } from '../analytics/recordProductEvent'
 import { sweepAllScopes } from '../workspaces/jobScopes'
+import { goalsAfterSessionChange } from '../goals/hooks'
 
 export const SESSION_INACTIVITY_TIMEOUT_MS = 24 * 60 * 60 * 1000
 const SWEEP_INTERVAL_MS = 15 * 60 * 1000
@@ -192,6 +193,7 @@ export async function sweepInactiveSessions(now = new Date()): Promise<number> {
           const result = await completeInactiveSession(id, now)
           if (!result.completed) continue
           completed += 1
+          await goalsAfterSessionChange(id, { source: 'session_inactivity', userId: result.userId })
           logger.info(
             { event: 'elevate.session_auto_completed', sessionId: id, endedAt: result.endedAt },
             'inactive session completed',

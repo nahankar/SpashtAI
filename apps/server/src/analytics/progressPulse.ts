@@ -7,6 +7,7 @@
 
 import type { SkillScores } from './skillScores'
 import { prisma } from '../lib/prisma'
+import { goalsAfterSessionChange } from '../goals/hooks'
 import { isPulseEligible } from '../lib/activityPolicy'
 import { lockWritableSession } from '../lib/sessionDiscard'
 import { eligiblePulseWhere } from './pulseEligibility'
@@ -99,7 +100,7 @@ export async function saveSkillScoresToPulse(
     })),
   )
 
-  return prisma.$transaction(async (tx) => {
+  const created = await prisma.$transaction(async (tx) => {
     if (source === 'elevate') await lockWritableSession(tx, sessionId)
     const activity = await tx.session.findUnique({
       where: { id: sessionId },
@@ -130,4 +131,7 @@ export async function saveSkillScoresToPulse(
     })
     return smoothedEntries.length
   })
+  // Goals: tracking changed the session's counting state. Never throws (see goals/hooks.ts).
+  await goalsAfterSessionChange(sessionId, { source: 'pulse_track', userId })
+  return created
 }

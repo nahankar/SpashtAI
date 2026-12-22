@@ -24,6 +24,7 @@ import {
 } from '../analytics/insightGenerator'
 import { resolveElevateAudioInputSignature } from '../analytics/insightProviders/resolveSessionAudio'
 import { saveSkillScoresToPulse } from '../analytics/progressPulse'
+import { goalsAfterSessionChange } from '../goals/hooks'
 import { generateTurnSuggestions } from '../analytics/turnSuggestions'
 import { getElevateSessionOwnerId, resolveRequestExportFlags } from '../lib/userExportFlags'
 import {
@@ -475,6 +476,9 @@ export async function runSessionAnalysis(
         console.error('Progress Pulse save failed:', pulseErr.message)
       }
     }
+
+    // Goals: scores (and possibly tracking) changed. Never throws; the recovery job covers a miss.
+    if (source === 'elevate') await goalsAfterSessionChange(sessionId, { source: 'analytics', userId: session.userId ?? undefined })
 
     const body = {
       sessionId,

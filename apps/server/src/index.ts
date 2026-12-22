@@ -124,6 +124,7 @@ import { startPaceReconciliationWorker } from './lib/paceReconciliationWorker'
 import { startDeliveryAlignmentWorker } from './lib/deliveryAlignmentWorker'
 import { startAudioEnrichmentRetryWorker } from './analytics/audioEnrichment'
 import { startSessionInactivityWorker } from './lib/sessionInactivityWorker'
+import { startGoalJobs } from './goals/job'
 
 const app = express()
 // Cloudflare → Nginx → Express; required for rate limiting and client IP
@@ -483,6 +484,7 @@ async function startServer() {
   warnIfCaptureRequestedInProduction()
   startInterviewEvaluatorWorker()
   startLearnerEvaluatorWorker()
+  startGoalJobs()
 
   // During `tsx watch` hot-reloads the previous process can still hold the port
   // for a brief moment when the new one starts. Instead of crashing on

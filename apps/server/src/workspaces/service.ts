@@ -12,6 +12,7 @@ import {
 } from './contracts'
 import { memberFeatureDecisions } from './productAccess'
 import { eraseMemberHistory } from './memberDeletion'
+import { goalsApplyMembership } from '../goals/hooks'
 import { establishWorkspace, requireWorkspaceManager, withPlatformWorkspaceAdmin, withWorkspaceActor, type WorkspaceTx } from './context'
 
 export const WORKSPACE_PRIVACY_NOTICE = 'This email is for organization access only after you join. Any previous Personal history is preserved and unavailable here. Use a different email for Personal access.'
@@ -74,6 +75,7 @@ export function acceptWorkspaceMembership(userId: string, slug: string, method?:
     const changed = await tx.workspaceMember.updateMany({ where: { workspaceId: workspace.id, userId, state: 'INVITED' },
       data: { state: 'ACTIVE', acceptedAt: new Date() } })
     if (changed.count) await audit(tx, workspace.id, userId, 'membership_accepted')
+    if (changed.count) await goalsApplyMembership(tx, workspace.id, userId, 'late_join')
     return { accepted: true }
   })
 }
@@ -241,6 +243,8 @@ export async function changeWorkspaceMember(tx: WorkspaceTx, scope: Awaited<Retu
   }
   const row = await tx.workspaceMember.update({ where: { id: target.id }, data: body })
   await audit(tx, scope.workspace.id, scope.member.userId, 'membership_updated', target.id, body)
+  // Goals: a reactivated or newly-learner member is considered for open auto-assign goals (removed learners stay excluded).
+  if (row.state === 'ACTIVE' && row.role === 'LEARNER' && (target.state !== 'ACTIVE' || target.role !== 'LEARNER')) await goalsApplyMembership(tx, scope.workspace.id, row.userId, 'late_join')
   return { id: row.id, role: row.role, state: row.state }
 }
 

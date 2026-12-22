@@ -1,5 +1,6 @@
 import type { Request, Response } from 'express'
 import { prisma } from '../lib/prisma'
+import { goalsAfterSessionChange } from '../goals/hooks'
 import { isPulseEligible, resolveContextScope } from '../lib/activityPolicy'
 import { Prisma } from '@prisma/client'
 import { getEnabledFeatures, isFeatureEnabled, type PlatformFeature } from '../lib/featureFlags'
@@ -197,6 +198,9 @@ export async function recordProgressPulse(req: Request, res: Response) {
         data: { progressPulseStatus: 'tracked' } })
       return { kind: 'created' as const, count: created.count }
     })
+    if (records.kind === 'created') {
+      for (const id of new Set(data.map(row => row.sessionId!))) await goalsAfterSessionChange(id, { source: 'pulse_legacy', userId })
+    }
     if (records.kind === 'not_found') return res.status(404).json({ error: 'Session not found for this owner and source' })
     if (records.kind === 'prepare_owned') {
       return res.status(400).json({
@@ -274,6 +278,7 @@ export async function trackElevateProgressPulse(req: Request, res: Response) {
         where: { id: sessionId },
         data: { progressPulseStatus: 'tracked' },
       })
+      await goalsAfterSessionChange(sessionId, { source: 'pulse_track', userId })
       return res.json({ success: true, pulseEntriesCreated: 0 })
     }
 
@@ -336,6 +341,7 @@ export async function skipProgressPulse(req: Request, res: Response) {
       })
     }
 
+    if (source === 'elevate') await goalsAfterSessionChange(sessionId, { source: 'pulse_skip', userId })
     recordFeatureUsage(req, 'progress_pulse', 'skipped', sessionId, { outcome: 'skipped', metadata: { source } })
     res.json({ success: true })
   } catch (error) {

@@ -23,6 +23,7 @@ import { deleteRecordingArtifact } from '../lib/sessionStorageCleanup'
 import { isValidInternalAgentRequest } from '../middleware/auth'
 import { scheduleElevateSessionAudioEnrichmentIfAnalyzed } from '../analytics/audioEnrichment'
 import { recordFeatureUsage } from '../middleware/tracking'
+import { goalsAfterSessionChange } from '../goals/hooks'
 import { currentListRole } from '../lib/listAccess'
 
 export async function listSessions(req: Request, res: Response) {
@@ -237,6 +238,9 @@ export async function endSession(req: Request, res: Response) {
         }),
       }
     })
+
+    // Goals: the session is now ended (duration may have changed). Never throws; the recovery job covers a miss.
+    await goalsAfterSessionChange(id, { source: 'session_end', userId: session.userId })
 
     const pointsOn = await areRewardPointsEnabled()
     // Feature tracking middleware runs when the response is sent. Derive this
@@ -606,6 +610,9 @@ export async function deleteSession(req: Request, res: Response) {
     }).catch((error) => {
       logger.warn({ err: error, sessionId: id }, 'Deferred Pulse cleanup for discarded session')
     })
+
+    // Goals: a discarded session stops counting immediately (the permanent lock marker is unaffected).
+    await goalsAfterSessionChange(id, { source: 'session_discard', userId: session.userId })
 
     enqueueSessionDeletion(id)
 

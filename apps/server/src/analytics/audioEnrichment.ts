@@ -14,6 +14,7 @@ import {
 import { lockWritableSession } from '../lib/sessionDiscard'
 import { calculateSkillScores, type TextSignals } from './skillScores'
 import { sweepAllScopes } from '../workspaces/jobScopes'
+import { goalsAfterSessionChange } from '../goals/hooks'
 
 const SIGNAL_API_URL = process.env.SIGNAL_API_URL || 'http://localhost:4001'
 const INTERNAL_AGENT_TOKEN =
@@ -483,6 +484,8 @@ export async function enrichElevateSessionAudio(sessionId: string): Promise<void
         void enrichElevateSessionAudio(sessionId)
       })
     }
+    // Goals: enrichment can recompute skill scores. Never throws; the recovery job covers a miss.
+    await goalsAfterSessionChange(sessionId, { source: 'audio_enrichment' })
   }
 }
 

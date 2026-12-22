@@ -4,6 +4,7 @@ import { dirname, join } from 'path'
 import { fileURLToPath } from 'url'
 import { Prisma } from '@prisma/client'
 import { prisma } from './prisma'
+import { goalsAfterSessionChange } from '../goals/hooks'
 import { resolveAgentPython } from './agentPython'
 import { lockWritableSession } from './sessionDiscard'
 import { resolveElevateAudioInputSignature, resolveElevateSessionAudio } from '../analytics/insightProviders/resolveSessionAudio'
@@ -293,7 +294,7 @@ export async function sweepDeliveryAlignment(sessionId?: string): Promise<void> 
     await prisma.session.updateMany({ where: { id: job.id, discardedAt: null }, data: {
       deliveryAlignmentStatus: 'processing', deliveryAlignmentAttempts: { increment: 1 },
     } })
-    try { await processSession(job.id, owner) } catch (error) {
+    try { await processSession(job.id, owner); await goalsAfterSessionChange(job.id, { source: 'delivery_alignment', userId: job.userId }) } catch (error) {
       const reason = error instanceof Error ? error.message : 'alignment_failed'
       await prisma.$transaction(async tx => {
         // Fence failure updates too: an upload may have requeued this session.

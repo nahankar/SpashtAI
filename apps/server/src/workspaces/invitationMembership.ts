@@ -1,6 +1,7 @@
 import type { Prisma, UserInvitation } from '@prisma/client'
 import { WorkspaceError, workspacesEnabled } from './contracts'
 import { assertWorkspaceDatabaseSafety } from './databaseSafety'
+import { goalsApplyMembership } from '../goals/hooks'
 
 /** Called before locking the invitation: every mutator acquires workspace -> invitation. */
 export async function lockInvitationTarget(tx: Prisma.TransactionClient, inv: UserInvitation) {
@@ -38,5 +39,7 @@ export async function acceptInvitedMembership(tx: Prisma.TransactionClient, inv:
     update: { state: 'ACTIVE', acceptedAt: new Date(), enrollmentResponses: responses, enrollmentFields: inv.enrollmentFields as Prisma.InputJsonArray } })
   for (const [feature, allowed] of Object.entries(features)) await tx.workspaceMemberFeature.upsert({ where: { workspaceId_memberId_feature: { workspaceId, memberId: member.id, feature } },
     create: { workspaceId, memberId: member.id, feature, allowed }, update: { allowed } })
+  // Goals: a late joiner receives open auto-assign goals. Savepoint-wrapped; a failure never blocks acceptance.
+  if (member.role === 'LEARNER') await goalsApplyMembership(tx, workspaceId, userId, 'late_join')
   await tx.workspaceAudit.create({ data: { workspaceId, actorUserId: userId, action: 'invitation_accepted', subjectId: inv.id, metadata: { role: inv.proposedRole, membershipId: member.id } } })
 }

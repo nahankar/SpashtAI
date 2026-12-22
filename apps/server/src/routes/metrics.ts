@@ -29,6 +29,7 @@ import {
   requeuePaceReconciliationData,
 } from '../lib/paceReconciliationWorker'
 import { resolveElevateSessionAudio } from '../analytics/insightProviders/resolveSessionAudio'
+import { goalsAfterSessionChange } from '../goals/hooks'
 import {
   buildReprocessTranscripts,
   buildReprocessTimelineWords,
@@ -239,6 +240,7 @@ export async function saveSessionMetrics(req: Request, res: Response) {
       }
     })
     if (paceRequeued) queuePaceReconciliation(sessionId)
+    await goalsAfterSessionChange(sessionId, { source: 'metrics' })
 
     res.json({ success: true, metrics })
   } catch (error) {
