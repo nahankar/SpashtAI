@@ -6,6 +6,8 @@
     "apps/server"
   ],
   "scripts": {
+    "test:coordinate": "node tools/test-coordinator/cli.mjs",
+    "test:coordinate:check": "node --test tools/test-coordinator/test/*.test.mjs",
     "dev:web": "npm --workspace apps/web run dev",
     "dev:server": "npm --workspace apps/server run dev",
     "dev": "concurrently -n web,server,signal,agent -c cyan,magenta,yellow,green \"npm:dev:web\" \"npm:dev:server\" \"npm:signal:dev\" \"npm:agent:dev:ext\"",

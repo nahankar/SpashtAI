@@ -1,5 +1,16 @@
 # SpashtAI agent guidance
 
+## Common heavy-test queue (all agents)
+
+Read `tools/test-coordinator/README.md`. Use the installed shared command
+`node "$HOME/.spashtai-testing/spasht-test.mjs"` to submit, inspect and follow heavy focused or release
+tests. Identical in-flight submissions join; do not start duplicate suites from another chat or IDE.
+Use your exact clean checkout and private config. The target checkout's canonical runner/policy remains
+authoritative. Focused completion is never a release pass. If the coordinator is not installed, install
+it from a clean committed tooling checkout before scheduling future runs; do not improvise a second queue.
+Preserve startup/operator holds and let existing unmanaged runs finish unchanged. Never stop another
+thread's services, edit its active checkout or adopt its partial evidence as a new release pass.
+
 ## Mandatory production release gate
 
 For every production application release, follow `tools/release-regression/README.md` and use

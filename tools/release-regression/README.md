@@ -1,5 +1,10 @@
 # Mandatory production release regression
 
+For shared execution across Codex, Copilot and other worktrees, use the
+[common test coordinator](../test-coordinator/README.md). It queues the commands below without changing
+this checkout's mandatory policy or deployment gate. Existing unmanaged runs finish unchanged; a startup
+hold prevents new work from competing with them. Focused job completion never authorizes a release.
+
 Every production application release needs a signed pass for its **full commit SHA and Git tree**.
 `infra/ec2/deploy.sh` refuses a missing, invalid, stale (24 hours), wrong-commit or incomplete report
 before installing dependencies, changing configuration, running migrations, publishing files or reloading processes.
