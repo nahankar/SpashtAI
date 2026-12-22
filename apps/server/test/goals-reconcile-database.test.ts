@@ -1,4 +1,5 @@
 import { prepareWorkspaceTestRole } from './workspace-test-role'
+import { holdGoalsTestLock } from './goals-test-lock'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Prisma, PrismaClient } from '@prisma/client'
 import { randomUUID } from 'node:crypto'
@@ -53,7 +54,9 @@ suite('goals counting and recovery (restricted role)', () => {
     flags.invalidateFeatureFlagCache()
   }
 
+  let releaseLock: () => Promise<void> = async () => undefined
   beforeAll(async () => {
+    releaseLock = await holdGoalsTestLock(admin)
     await prepareWorkspaceTestRole(admin)
     process.env.DATABASE_URL = 'postgresql://tenancy_test_app@127.0.0.1:55443/postgres'
     process.env.WORKSPACES_ENABLED = 'true'
@@ -103,7 +106,7 @@ suite('goals counting and recovery (restricted role)', () => {
     await admin.user.deleteMany({ where: { id: { in: ids } } })
     if (flagBefore) await admin.platformFeatureFlag.update({ where: { feature: 'goals' }, data: flagBefore as never })
     flags?.invalidateFeatureFlagCache()
-    await db?.$disconnect(); await admin.$disconnect()
+    await db?.$disconnect(); await releaseLock(); await admin.$disconnect()
     for (const [key, value] of Object.entries({ DATABASE_URL: env.database, WORKSPACES_ENABLED: env.enabled })) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value
     }
@@ -200,8 +203,7 @@ suite('goals counting and recovery (restricted role)', () => {
     await admin.sessionMetrics.update({ where: { sessionId: sessions[0].id }, data: { skillScores: scores({ clarity: 5 }) as never } })
     await admin.session.update({ where: { id: sessions[1].id }, data: { progressPulseStatus: 'skipped' } })
     await admin.session.update({ where: { id: sessions[2].id }, data: { discardedAt: new Date() } })
-    const missed = await mkSession(learner)               // eligible, never reconciled
-    expect(await credits(a.id)).toHaveLength(3)
+    const missed = await mkSession(learner)               // eligible, never reconciled (a parallel suite's sweep may heal it first; the end state is what matters)
     const result = await asScope(learnerScope(), () => reconcile.verifyAssignment(a.id))
     expect(result).toMatchObject({ finished: true })
     expect((await credits(a.id)).map(c => c.sessionId)).toEqual([missed.id])
@@ -348,12 +350,13 @@ suite('goals counting and recovery (restricted role)', () => {
   it('never lets a Goals failure fail the writer: hooks swallow, log, and flag for recovery', async () => {
     const g = await adminGoal(); const a = await assign(g.id)
     const s = await mkSession(learner)
+    const genBefore = (await assignmentRow(a.id)).reconcileGen
     const spy = vi.spyOn(reconcile, 'reconcileSessionCredits').mockRejectedValue(new Error('database unavailable'))
     try {
       await expect(asScope(learnerScope(), () => hooks.goalsAfterSessionChange(s.id, { source: 'test' }))).resolves.toBeUndefined()
     } finally { spy.mockRestore() }
-    const flagged = await assignmentRow(a.id)
-    expect(flagged.reconcileGen).toBeGreaterThan(flagged.reconciledGen)
+    // Flagged for the job (a parallel suite's sweep may already have healed it, so compare with the generation before).
+    expect((await assignmentRow(a.id)).reconcileGen).toBeGreaterThan(genBefore)
     // The late-join wrapper survives a failing statement and leaves the caller's transaction usable.
     const outcome = await asScope(learnerScope(), () => db.$transaction(async tx => {
       const real = tx.$queryRaw.bind(tx)

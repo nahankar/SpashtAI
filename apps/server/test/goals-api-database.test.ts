@@ -1,4 +1,5 @@
 import { prepareWorkspaceTestRole } from './workspace-test-role'
+import { holdGoalsTestLock } from './goals-test-lock'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Prisma, PrismaClient } from '@prisma/client'
 import { randomUUID } from 'node:crypto'
@@ -53,7 +54,9 @@ suite('goals use cases (restricted role)', () => {
     flags.invalidateFeatureFlagCache()
   }
 
+  let releaseLock: () => Promise<void> = async () => undefined
   beforeAll(async () => {
+    releaseLock = await holdGoalsTestLock(admin)
     await prepareWorkspaceTestRole(admin)
     process.env.DATABASE_URL = 'postgresql://tenancy_test_app@127.0.0.1:55443/postgres'
     process.env.WORKSPACES_ENABLED = 'true'
@@ -103,7 +106,7 @@ suite('goals use cases (restricted role)', () => {
     await admin.user.deleteMany({ where: { id: { in: ids } } })
     if (flagBefore) await admin.platformFeatureFlag.update({ where: { feature: 'goals' }, data: flagBefore as never })
     flags?.invalidateFeatureFlagCache()
-    await db?.$disconnect(); await admin.$disconnect()
+    await db?.$disconnect(); await releaseLock(); await admin.$disconnect()
     for (const [key, value] of Object.entries({ DATABASE_URL: env.database, WORKSPACES_ENABLED: env.enabled })) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value
     }

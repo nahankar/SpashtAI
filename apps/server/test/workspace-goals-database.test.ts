@@ -1,4 +1,5 @@
 import { prepareWorkspaceTestRole } from './workspace-test-role'
+import { holdGoalsTestLock } from './goals-test-lock'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { Prisma, PrismaClient } from '@prisma/client'
 import { randomUUID } from 'node:crypto'
@@ -66,7 +67,9 @@ suite('workspace goals database foundation', () => {
     await admin.platformFeatureFlag.update({ where: { feature: 'goals' }, data: { hidden: !open, disabled: !open } })
   }
 
+  let releaseLock: () => Promise<void> = async () => undefined
   beforeAll(async () => {
+    releaseLock = await holdGoalsTestLock(admin)
     await prepareWorkspaceTestRole(admin)
     process.env.DATABASE_URL = 'postgresql://tenancy_test_app@127.0.0.1:55443/postgres'
     process.env.WORKSPACES_ENABLED = 'true'
@@ -101,7 +104,7 @@ suite('workspace goals database foundation', () => {
     await admin.workspace.deleteMany({ where: { OR: [{ id: { in: [alpha, beta].filter(Boolean) } }, { personalOwnerId: { in: ids } }] } })
     await admin.user.deleteMany({ where: { id: { in: ids } } })
     if (flagBefore) await admin.platformFeatureFlag.update({ where: { feature: 'goals' }, data: flagBefore })
-    await db?.$disconnect(); await admin.$disconnect()
+    await db?.$disconnect(); await releaseLock(); await admin.$disconnect()
     for (const [key, value] of Object.entries({ DATABASE_URL: env.database, WORKSPACES_ENABLED: env.enabled })) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value
     }
