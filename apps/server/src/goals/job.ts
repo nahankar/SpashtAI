@@ -1,0 +1,121 @@
+import { currentDataScope, runOutsideDataScope } from '../lib/dataScope'
+import { getFeatureFlagsMap } from '../lib/featureFlags'
+import { logger } from '../lib/logger'
+import { prisma } from '../lib/prisma'
+import { sweepAllScopes } from '../workspaces/jobScopes'
+import { ASSIGNMENTS_PER_RUN, PERSONAL_ASSIGNMENTS_PER_SWEEP, VERIFY_INTERVAL_HOURS } from './constants'
+import { goalsEnabledHere } from './hooks'
+import { verifyAssignment } from './reconcile'
+
+export interface GoalSweepStats { assignments: number; processed: number; unfinished: number; failures: number; membershipsApplied: number }
+const stats = (): GoalSweepStats => ({ assignments: 0, processed: 0, unfinished: 0, failures: 0, membershipsApplied: 0 })
+
+/**
+ * Due when a newer request exists (reconcileGen > reconciledGen) or the last full verification is older than
+ * VERIFY_INTERVAL_HOURS (or never happened). In a learner scope RLS limits rows to that learner; the Personal sweep runs
+ * unscoped and is limited to Personal rows, paged by id so one failing assignment cannot starve the rest.
+ */
+async function dueAssignmentIds(limit: number, after?: string): Promise<Array<{ id: string; userId: string }>> {
+  const scope = currentDataScope()
+  const interval = `${VERIFY_INTERVAL_HOURS} hours`
+  return scope
+    ? prisma.$queryRaw<Array<{ id: string; userId: string }>>`SELECT id, "userId" FROM "GoalAssignment"
+        WHERE "userId" = ${scope.actorId} AND "workspaceId" = ${scope.workspaceId} AND "removedAt" IS NULL
+          AND ("reconcileGen" > "reconciledGen" OR "verifiedAt" IS NULL OR "verifiedAt" < now() - ${interval}::interval)
+          AND (${after ?? null}::text IS NULL OR id > ${after ?? null}::text)
+        ORDER BY id LIMIT ${limit}`
+    : prisma.$queryRaw<Array<{ id: string; userId: string }>>`SELECT id, "userId" FROM "GoalAssignment"
+        WHERE "workspaceKind" = 'PERSONAL' AND "removedAt" IS NULL
+          AND ("reconcileGen" > "reconciledGen" OR "verifiedAt" IS NULL OR "verifiedAt" < now() - ${interval}::interval)
+          AND (${after ?? null}::text IS NULL OR id > ${after ?? null}::text)
+        ORDER BY id LIMIT ${limit}`
+}
+
+/** One learner scope (or the Personal pass): verify due assignments, bounded per run. */
+async function reconcileDueInCurrentScope(total: GoalSweepStats): Promise<void> {
+  const scope = currentDataScope()
+  if (scope && !(await goalsEnabledHere())) return
+  const limit = scope ? ASSIGNMENTS_PER_RUN : PERSONAL_ASSIGNMENTS_PER_SWEEP
+  const allowed = new Map<string, boolean>()
+  let after: string | undefined
+  let seen = 0
+  while (seen < limit) {
+    const rows = await dueAssignmentIds(Math.min(50, limit - seen), after)
+    if (!rows.length) break
+    for (const row of rows) {
+      after = row.id; seen += 1
+      if (!scope) {
+        if (!allowed.has(row.userId)) allowed.set(row.userId, await goalsEnabledHere(row.userId))
+        if (!allowed.get(row.userId)) continue
+      }
+      total.assignments += 1
+      try {
+        const result = await verifyAssignment(row.id)
+        total.processed += result.processed
+        if (!result.finished) total.unfinished += 1
+      } catch (error) {
+        total.failures += 1
+        logger.error({ err: error, assignmentId: row.id }, 'Goals: verification of one assignment failed; it stays due and retries next cycle')
+      }
+    }
+    if (rows.length < Math.min(50, limit)) break
+  }
+}
+
+/** Recovery sweep (every 15 minutes): Personal pass, then once per organization learner with due work. */
+export async function runGoalReconciliationSweep(): Promise<GoalSweepStats> {
+  const total = stats()
+  await sweepAllScopes('goal_reconciliation', () => reconcileDueInCurrentScope(total))
+  if (total.assignments || total.failures) logger.info({ ...total }, 'Goals: reconciliation sweep finished')
+  return total
+}
+
+/**
+ * Membership sync (every 15 minutes): learners who match an open auto-assign goal but have no assignment row, including
+ * members with no sessions and no assignments at all. Discovery is organization-only (workspace_job_scopes); the hook
+ * runs as the learner, so the SQL function's own actor check applies.
+ */
+export async function runGoalMembershipSync(): Promise<GoalSweepStats> {
+  const total = stats()
+  await sweepAllScopes('goal_membership_sync', async () => {
+    const scope = currentDataScope()
+    if (!scope || !(await goalsEnabledHere())) return
+    const rows = await prisma.$queryRaw<Array<{ n: number }>>`SELECT public.goal_apply_membership(${scope.workspaceId}::text, ${scope.actorId}::text, 'late_join'::text) AS n`
+    total.membershipsApplied += Number(rows[0]?.n ?? 0)
+  })
+  if (total.membershipsApplied) logger.info({ ...total }, 'Goals: membership sync assigned learners')
+  return total
+}
+
+let timer: NodeJS.Timeout | undefined
+let running = false
+/** Starts the 15-minute sweeps. Errors are logged and never reach the process. Safe to call once at startup. */
+export function startGoalJobs(intervalMs = 15 * 60_000): void {
+  if (timer) return
+  const tick = async () => {
+    if (running) return
+    running = true
+    try {
+      await runOutsideDataScope(async () => {
+        if (!(await goalsPlatformOn())) return
+        await runGoalMembershipSync()
+        await runGoalReconciliationSweep()
+      })
+    } catch (error) {
+      logger.error({ err: error }, 'Goals: sweep failed')
+    } finally { running = false }
+  }
+  timer = setInterval(() => { void tick() }, intervalMs)
+  timer.unref?.()
+}
+
+/** The global kill switch, read through the cached flag map; when it is off the sweeps do nothing at all. */
+async function goalsPlatformOn(): Promise<boolean> {
+  const flags = await getFeatureFlagsMap()
+  return !flags.goals.hidden && !flags.goals.disabled
+}
+
+export function stopGoalJobs(): void {
+  if (timer) clearInterval(timer)
+  timer = undefined
+}

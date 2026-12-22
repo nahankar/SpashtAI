@@ -273,6 +273,8 @@ BEGIN
  IF NOT FOUND THEN RETURN false; END IF;
  RETURN s."userId"=a."userId" AND s."workspaceId"=a."workspaceId" AND s.module='elevate' AND s.purpose='COMMUNICATION'
   AND s."endedAt" IS NOT NULL AND s."discardedAt" IS NULL AND s."progressPulseStatus"='tracked'
+  AND s."focusArea" IS DISTINCT FROM 'snapshot'
+  AND NOT EXISTS (SELECT 1 FROM public."PreparationPractice" pp WHERE pp."sessionId"=s.id)
   AND (s."startedAt" AT TIME ZONE 'UTC') >= a."assignedAt"
   AND (g."focusArea" IS NULL OR s."focusArea" = g."focusArea");
 END $$;

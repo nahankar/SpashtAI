@@ -189,6 +189,10 @@ suite('workspace goals database foundation', () => {
       const bad = await mkSession(learner, over)
       await expect(credit(alpha, learner, a, bad.id)).rejects.toThrow()
     }
+    // Quick-try snapshots never feed Pulse, so never a goal (even an Any goal).
+    const anyGoal = await adminGoal({ focusArea: null }); const anyAssignment = await assign(anyGoal.id, learner)
+    await expect(credit(alpha, learner, anyAssignment, (await mkSession(learner, { focusArea: 'snapshot' })).id)).rejects.toThrow()
+    await expect(credit(alpha, learner, anyAssignment, (await mkSession(learner, { focusArea: 'structure' })).id)).resolves.toBeTruthy()
     const foreign = await mkSession(other)
     await expect(credit(alpha, learner, a, foreign.id)).rejects.toThrow()
     const g2 = await adminGoal(); const a2 = await assign(g2.id, other)
