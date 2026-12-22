@@ -13,7 +13,7 @@ export const defaultHome = () => path.join(os.homedir(), '.spashtai-testing');
 export const git = (root, ...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 function privateDir(dir) {
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const s = fs.lstatSync(dir);
   if (!s.isDirectory() || s.isSymbolicLink() || s.uid !== process.getuid() || (s.mode & 0o077)) throw Error('Coordinator directory must be owned by you, private (700), and not a symlink');
 }
@@ -165,7 +165,9 @@ export class Coordinator {
     return this.transaction(state => { const j = state.jobs.find(j => j.id === id); if (j?.status !== 'queued') throw Error('Only queued jobs can be cancelled; running processes are never killed by this command'); j.status = 'cancelled'; j.finishedAt = new Date().toISOString(); return { cancelled: id }; });
   }
   async status() {
-    const state = await this.transaction(s => structuredClone(s));
+    // Writers publish with an atomic rename, so observers need no write lock or queue mutation.
+    const state = fs.existsSync(this.stateFile) ? read(this.stateFile) : { schema: 1, holds: [], jobs: [] };
+    if (state.schema !== 1) throw Error('Unsupported coordinator state schema');
     return { schema: 1, holds: state.holds, jobs: state.jobs.map(j => ({
       id: j.id, label: j.label, profile: j.profile, status: j.status, root: j.root, commit: j.commit,
       requesters: j.requesters, submittedAt: j.submittedAt, startedAt: j.startedAt, finishedAt: j.finishedAt,

@@ -172,3 +172,11 @@ test('Markdown status reports owners and progress without exposing secrets', asy
   assert.match(text, /Codex/); assert.match(text, /queued/); assert.match(text, /never authorizes deployment/);
   assert.ok(!text.includes('PRIVATE KEY'));
 });
+test('following status never rewrites state or takes a writer lock', async t => {
+  const f = fixture(t); await f.coordinator.hold('Existing run');
+  const file = path.join(f.home, 'state.json'), before = fs.statSync(file);
+  fs.mkdirSync(path.join(f.home, 'state.lock'));
+  await f.coordinator.status();
+  const after = fs.statSync(file);
+  assert.equal(after.ino, before.ino); assert.equal(after.mtimeMs, before.mtimeMs);
+});
