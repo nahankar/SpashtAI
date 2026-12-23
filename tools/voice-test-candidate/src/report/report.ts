@@ -127,13 +127,14 @@ export function renderMarkdown(r: RunReport, t0: number): string {
   for (const t of r.turns) {
     lines.push(`### Turn ${t.turn} (SpashtAI speech ended at ${fmt(t.appSpeechEndEpoch - t0)})`, '', `**SpashtAI (heard):** ${t.heard}`, '')
     if (t.spoken) {
-      lines.push(`**Candidate (spoken):** ${t.spoken}`, '')
-      lines.push(`Response gap ${fmt(t.responseGapMs)} · SpashtAI responded after ${fmt(t.appResponseLatencyMs)} · mic open at start: ${t.micOpenAtStart ? 'yes' : 'no'}${t.stoppedEarly ? ' · stopped early (yielded)' : ''}`)
+      lines.push(`**Candidate (${t.stoppedEarly ? 'intended; playback stopped early' : 'spoken'}):** ${t.spoken}`, '')
+      lines.push(`Response gap ${fmt(t.responseGapMs)} · SpashtAI responded after ${fmt(t.appResponseLatencyMs)} · mic open at start: ${t.micOpenAtStart ? 'yes' : 'no'}`)
       lines.push(`On the app microphone track: ${t.micTrackVoicedMs === undefined ? 'not measured' : `${fmt(t.micTrackVoicedMs)} voiced`} · in the app's saved transcript: ${t.savedRecall === undefined ? 'not compared' : `${Math.round(t.savedRecall * 100)}% of its words${t.savedRecall < 0.3 ? ' — POTENTIALLY MISSING' : ''}`}`)
       const meta = t.audioMeta as { insertedPausesMs?: number[]; measuredPausesMs?: number[]; file?: string } | undefined
       if (meta?.insertedPausesMs?.length) lines.push(`Inserted pauses ${meta.insertedPausesMs.join(', ')} ms; measured in audio ${meta.measuredPausesMs?.join(', ') || 'none'} ms`)
       if (meta?.file) lines.push(`Audio: \`${meta.file}\``)
-    } else lines.push(`**Candidate:** stayed silent (${t.suppressed ?? `decision: ${t.decision}`})`)
+    } else if (t.audioError !== undefined) lines.push(`**Candidate:** audio failed${t.candidateStartEpoch ? ' after playback began' : ' before playback began'} — ${t.audioError}`)
+    else lines.push(`**Candidate:** stayed silent (${t.suppressed ?? `decision: ${t.decision}`})`)
     if (t.deliberateSilenceMs) lines.push(`Deliberate silence ${fmt(t.deliberateSilenceMs)}; SpashtAI spoke during it: ${t.appSpokeDuringSilence ? 'yes' : 'no'}`)
     lines.push('')
   }

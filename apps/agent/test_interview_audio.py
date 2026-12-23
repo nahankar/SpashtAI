@@ -120,15 +120,18 @@ class RecognizerStallTests(unittest.IsolatedAsyncioTestCase):
         replacement = Recognizer({4: 'interim', 6: 'final'})
         _, task = self.supervise(watch, [first, replacement])
         watch.speech_started()
-        await self.send(1, 2, 3)
-        await asyncio.sleep(.15)  # committed words end before the margin; speech continues without a pause
-        await self.send(4, 5, 6)
+        # Real-time audio: frames are stamped on the audio timeline, so a pause is audio (here quiet frames), not
+        # a delay in delivery.
+        await self.send(1, 2, 3, gap=.01)
+        await self.send(*[0] * 15, gap=.01)  # committed words end before the margin; voice activity continues
+        await self.send(4, 5, 6, gap=.01)
         watch.speech_ended()  # the utterance continued past the final with no further results
         await asyncio.sleep(.3)
         self.assertTrue(first.closed)
-        self.assertEqual(first.received, [1, 2, 3, 4, 5, 6])
+        self.assertEqual([mark for mark in first.received if mark], [1, 2, 3, 4, 5, 6])
         # Only audio after the committed final is resent, in order, then live audio follows.
-        self.assertEqual(replacement.received[:3], [4, 5, 6])
+        self.assertEqual([mark for mark in replacement.received if mark][:3], [4, 5, 6])
+        self.assertLess(replacement.received.count(0), 15)
         self.assertEqual([r for r in self.results if r[0] == 'final'], [('final', 3), ('final', 6)])
         self.assertEqual(self.issues[0][0], 'restarted')
         self.assertEqual(self.issues[0][1]['lostSeconds'], 0)
@@ -371,6 +374,15 @@ class DevSttFaultTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(once, [script[:2], script])
         repeated = await self.collect("stall-repeatedly", [script] * 4)
         self.assertEqual(repeated, [script[:2], [], [], script])
+        partial = await self.collect("partial-stall-repeatedly", [script] * 4)
+        self.assertEqual(partial, [script[:1], [], script, script])
+
+    def test_recovery_probe_modes_retain_the_local_only_guard(self):
+        for mode in ['partial-stall-repeatedly', 'no-audio-once']:
+            local = {'SPASHTAI_DEV_STT_FAULT': mode, 'LIVEKIT_URL': 'ws://127.0.0.1:7940'}
+            self.assertEqual(dev_stt_fault(local), mode)
+            self.assertIsNone(dev_stt_fault({**local, 'ENVIRONMENT': 'production'}))
+            self.assertIsNone(dev_stt_fault({**local, 'LIVEKIT_URL': 'wss://production.invalid'}))
 
 
 class RecognizerWatchLiveRegressionTests(unittest.TestCase):
@@ -394,3 +406,92 @@ class RecognizerWatchLiveRegressionTests(unittest.TestCase):
         self.watch.speech_started(55.0); self.now = 58.0
         self.assertAlmostEqual(self.watch.voiced_between(10.0, 40.0), .7)
         self.assertAlmostEqual(self.watch.voiced_between(50.0, 60.0), 3.0)  # the current run counts up to now
+
+
+class RecognizerWatchCoverageTests(unittest.TestCase):
+    """A result is progress when it arrives; only a final's provider timing discharges the speech it covers."""
+
+    def setUp(self):
+        self.now = 100.0
+        self.watch = RecognizerWatch(stall=6, min_voiced=1.5, clock=lambda: self.now)
+
+    def at(self, now):
+        self.now = now
+        return self.watch
+
+    def stalled_at(self, now):
+        return self.at(now).stalled()
+
+    def test_a_delayed_final_for_older_speech_leaves_newer_completed_speech_owed(self):
+        self.at(100).speech_started(100); self.at(102).speech_ended(102); self.watch.result(False)
+        self.at(103).speech_started(103); self.at(105).speech_ended(105)
+        self.at(106).result(True, covered_until=102.0)       # arrives after the newer speech ended
+        self.assertFalse(self.stalled_at(111.9))              # the stream made progress at 106
+        self.assertTrue(self.stalled_at(112.0))               # but 103..105 still has no result
+        self.assertAlmostEqual(self.watch.replay_from(), 102.1)  # resent from just after the covered words
+        self.at(112).result(True, covered_until=105.0)
+        self.assertFalse(self.stalled_at(140.0))
+
+    def test_an_older_final_arriving_out_of_order_never_moves_coverage_back(self):
+        self.at(100).speech_started(100); self.at(104).speech_ended(104)
+        self.at(104.5).result(True, covered_until=104.0)
+        self.at(105).result(True, covered_until=101.0)
+        self.assertEqual(self.watch.committed_until, 104.0)
+        self.assertFalse(self.stalled_at(140.0))
+
+    def test_late_interims_are_progress_but_still_owe_a_final(self):
+        self.at(100).speech_started(100); self.at(104).speech_ended(104)
+        self.at(107).result(False)                            # a late partial: the stream is alive, not finished
+        self.assertFalse(self.stalled_at(112.9))
+        self.assertTrue(self.stalled_at(113.0))
+        self.assertAlmostEqual(self.watch.replay_from(), 99.7)
+        self.at(112).result(True, covered_until=104.0)
+        self.assertFalse(self.stalled_at(140.0))
+
+    def test_active_speech_beyond_the_coverage_is_owed_from_the_last_progress(self):
+        self.at(100).speech_started(100)
+        self.at(102).result(True, covered_until=101.0)       # learner keeps talking past the final
+        self.assertFalse(self.stalled_at(107.9))
+        self.assertTrue(self.stalled_at(108.0))
+        self.assertAlmostEqual(self.watch.replay_from(), 101.1)
+
+    def test_several_short_runs_beyond_the_coverage_add_up(self):
+        self.at(100).speech_started(100); self.at(101).speech_ended(101)
+        self.at(101.2).result(True, covered_until=101.0)
+        self.at(102).speech_started(102); self.at(102.8).speech_ended(102.8)  # each run alone is short
+        self.at(103.5).speech_started(103.5); self.at(104.3).speech_ended(104.3)
+        self.assertFalse(self.stalled_at(107.9))
+        self.assertTrue(self.stalled_at(108.0))              # 1.6 s of speech beyond the coverage since 102
+        self.assertAlmostEqual(self.watch.replay_from(), 101.1)
+
+    def test_one_short_run_beyond_the_coverage_is_owed_nothing(self):
+        self.at(100).speech_started(100); self.at(101).speech_ended(101)
+        self.at(101.2).result(True, covered_until=101.0)
+        self.at(102).speech_started(102); self.at(102.8).speech_ended(102.8)
+        self.assertFalse(self.stalled_at(140.0))
+
+    def test_a_final_without_timing_is_progress_but_covers_nothing(self):
+        self.at(100).speech_started(100); self.at(103).speech_ended(103)
+        self.at(103.5).result(True)                           # arrival time proves nothing about its audio
+        self.assertEqual(self.watch.untimed_finals, 1)
+        self.assertFalse(self.stalled_at(109.4))
+        self.assertTrue(self.stalled_at(109.5))
+        self.assertAlmostEqual(self.watch.replay_from(), 99.7)   # the speech is resent rather than lost
+        self.at(109.6).result(True, covered_until=103.0)
+        self.assertEqual(self.watch.untimed_finals, 0)
+        self.assertFalse(self.stalled_at(140.0))
+
+    def test_untimed_finals_after_a_timed_one_replay_from_the_timed_coverage(self):
+        self.at(100).speech_started(100); self.at(102).speech_ended(102)
+        self.at(102.2).result(True, covered_until=102.0)
+        self.at(103).speech_started(103); self.at(105).speech_ended(105)
+        self.at(105.5).result(True)
+        self.assertTrue(self.stalled_at(111.5))
+        self.assertAlmostEqual(self.watch.replay_from(), 102.1)
+
+    def test_a_restart_gives_the_owed_speech_a_fresh_window(self):
+        self.at(100).speech_started(100); self.at(103).speech_ended(103)
+        self.assertTrue(self.stalled_at(106.0))
+        self.at(106).restarted()
+        self.assertFalse(self.stalled_at(117.9))              # backed off to 12 s from the restart
+        self.assertTrue(self.stalled_at(118.0))

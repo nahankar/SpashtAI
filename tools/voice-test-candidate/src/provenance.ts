@@ -28,6 +28,7 @@ export interface ComponentProvenance {
   basis: string
   /** Non-secret targeting values (LIVEKIT_URL, SERVER_URL, VITE_API_BASE_URL) with where they came from. */
   targets?: Record<string, { value: string; source: string }>
+  recoveryFaultActive?: boolean
 }
 
 type Exec = (cmd: string, args: string[]) => string
@@ -106,7 +107,8 @@ export function gitState(dir: string, exec: Exec = defaultExec) {
   const commit = tryExec(exec, 'git', ['-C', top, 'rev-parse', 'HEAD'])
   const branch = tryExec(exec, 'git', ['-C', top, 'branch', '--show-current'])
   // Scoped to the component's own directory: unrelated edits elsewhere in the checkout do not change what it runs.
-  const dirty = (tryExec(exec, 'git', ['-C', top, 'status', '--porcelain', '--untracked-files=no', '--', dir]) ?? '').length > 0
+  const status = tryExec(exec, 'git', ['-C', top, 'status', '--porcelain', '--untracked-files=normal', '--', dir])
+  const dirty = status === null ? undefined : status.length > 0
   // The reflog records when HEAD last moved (commit, checkout, reset), which is what a running process may predate.
   const moved = tryExec(exec, 'git', ['-C', top, 'reflog', '-1', '--date=iso-strict', '--format=%gd'])
   const headMovedAt = moved?.match(/\{(.+)\}/)?.[1] ?? tryExec(exec, 'git', ['-C', top, 'log', '-1', '--format=%cI'])
@@ -141,6 +143,7 @@ export function startRevision(top: string, dir: string, processStartedAt: string
 
 export function judge(p: Pick<ComponentProvenance, 'commit' | 'dirty' | 'processStartedAt' | 'headMovedAt'> & { start?: { rev: string; sameTree: boolean } | null }): { status: ComponentProvenance['status']; basis: string } {
   if (!p.commit) return { status: 'unknown', basis: 'process found but its directory is not a Git checkout' }
+  if (p.dirty === undefined) return { status: 'unverified', basis: 'could not inspect Git status for its source directory' }
   if (p.dirty) return { status: 'unverified', basis: 'its source directory has uncommitted changes; the running code is not a single commit' }
   if (!p.processStartedAt || !p.headMovedAt) return { status: 'unverified', basis: 'could not compare process start with the last HEAD movement' }
   if (new Date(p.processStartedAt).getTime() < new Date(p.headMovedAt).getTime()) {
@@ -164,8 +167,11 @@ function inspectProcess(component: ComponentProvenance['component'], pid: number
   const cwd = processCwd(pid, exec)
   const git = cwd ? gitState(cwd, exec) : null
   const processStartedAt = processStart(pid, exec) ?? undefined
+  const agent = component === 'agent'
+  const { SPASHTAI_DEV_STT_FAULT: fault, ...targets } = effectiveTargets(pid, cwd,
+    agent ? [...keys, 'SPASHTAI_DEV_STT_FAULT'] : keys, exec)
   const base = { component, endpoint, pid, sourceDir: cwd ?? undefined, branch: git?.branch, commit: git?.commit, dirty: git?.dirty,
-    processStartedAt, headMovedAt: git?.headMovedAt, targets: keys.length ? effectiveTargets(pid, cwd, keys, exec) : undefined }
+    processStartedAt, headMovedAt: git?.headMovedAt, targets, ...(agent ? { recoveryFaultActive: Boolean(fault?.value.trim()) } : {}) }
   const start = git?.top && cwd && processStartedAt ? startRevision(git.top, cwd, processStartedAt, exec) : null
   return { ...base, ...judge({ ...base, start }) }
 }

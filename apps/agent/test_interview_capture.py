@@ -304,6 +304,188 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
         await self.capture.drain(self.session,'FINISH',str(uuid4()))
         self.assertEqual([b['text'] for p,b in self.sent if p.endswith('/chunks')],['First clause.','and the cache.'])
 
+    async def test_a_partial_of_a_replaced_recognizer_is_resolved_by_any_final_reaching_it(self):
+        now=time.time()
+        self.capture.observe_provider_transcript('and the ca',False,start=now-1.0,end=now-.6,word_end=now-.6)
+        self.capture.recognizer_restarted()
+        self.assertTrue(self.capture.pending_interim)
+        # The replacement segments the replayed audio differently: its final starts later than the old partial.
+        self.later(.03,lambda:self.capture.observe_provider_transcript('the cache.',True,start=now-.8,end=now-.2,word_end=now-.25))
+        loop=asyncio.get_running_loop(); start=loop.time()
+        await self.capture.drain(self.session,'FINISH',str(uuid4()))
+        self.assertLess(loop.time()-start,MAX_BARRIER)
+        self.assertEqual([b['text'] for p,b in self.sent if p.endswith('/chunks')],['the cache.'])
+
+    async def test_a_partial_of_a_replaced_recognizer_is_never_ignored_as_noise(self):
+        self.capture.observe_provider_transcript('Confirmed.',True)
+        self.capture.observe_provider_transcript('and then',False)
+        self.capture.recognizer_restarted()
+        with self.assertRaisesRegex(CaptureUnavailable,'TRANSCRIPT_PENDING'):
+            await self.capture.drain(self.session,'FINISH',str(uuid4()),accept_vad_only=True)
+        self.assertTrue(self.capture.accepting)
+
+    # ---- abandoned partials: only audio a final demonstrably reaches is resolved ----------------
+    def partial(self, text, start, end):
+        self.capture.observe_provider_transcript(text,False,start=start,end=end,word_end=end)
+
+    def final(self, text, start, end):
+        self.capture.observe_provider_transcript(text,True,start=start,end=end,word_end=end)
+
+    def chunks(self):
+        return [b['text'] for p,b in self.sent if p.endswith('/chunks')]
+
+    async def test_a_replacement_final_for_the_beginning_of_a_partial_leaves_its_tail_pending(self):
+        self.capture.observe_speech_start(100.0)
+        self.partial('one two three four',100.0,104.0)
+        self.capture.observe_speech_end(104.0)
+        self.capture.recognizer_restarted()
+        self.final('one two',100.0,102.0)
+        self.assertTrue(self.capture.pending_interim)
+        with self.assertRaisesRegex(CaptureUnavailable,'TRANSCRIPT_PENDING'):
+            await self.capture.drain(self.session,'FINISH',str(uuid4()))
+        self.assertEqual([p for p,_ in self.sent if p.endswith('/receipts')],[])
+        self.assertTrue(self.capture.accepting)
+        # The replay goes on and its next final reaches the end of the old partial: Finish now succeeds.
+        self.later(.03,lambda:self.final('three four',102.1,104.0))
+        ack=await self.capture.drain(self.session,'FINISH',str(uuid4()))
+        self.assertEqual(ack['action'],'FINISH')
+        self.assertEqual(self.chunks(),['one two','three four'])
+
+    async def test_several_replacement_finals_together_complete_the_remainder(self):
+        self.partial('one two three four five six',100.0,106.0)
+        self.capture.recognizer_restarted()
+        self.final('one two',100.0,102.0)
+        self.final('three four',102.1,104.0)
+        self.assertTrue(self.capture.pending_interim)
+        self.final('five six',104.1,106.0)
+        self.assertFalse(self.capture.pending_interim)
+        await self.capture.drain(self.session,'FINISH',str(uuid4()))
+        self.assertEqual(self.chunks(),['one two','three four','five six'])
+
+    async def test_repeated_restarts_keep_the_unresolved_tail(self):
+        self.partial('one two three four',100.0,104.0)
+        self.capture.recognizer_restarted()
+        self.partial('one two three',100.0,103.0)         # the replacement stalls part-way through as well
+        self.capture.recognizer_restarted()
+        self.final('one two',100.0,102.0)
+        self.final('three',102.1,103.2)
+        self.assertTrue(self.capture.pending_interim)     # 'four' (to 104) is still unrecognised
+        self.final('four',103.3,104.0)
+        self.assertFalse(self.capture.pending_interim)
+        await self.capture.drain(self.session,'FINISH',str(uuid4()))
+        self.assertEqual(self.chunks(),['one two','three','four'])
+
+    async def test_a_final_missing_the_last_word_does_not_resolve_the_partial(self):
+        self.partial('one two three',100.0,103.0)
+        self.capture.recognizer_restarted()
+        self.final('one two',100.0,102.6)                 # the last word ends 0.4 s later
+        self.assertTrue(self.capture.pending_interim)
+        self.final('three',102.7,102.9)                   # provider word ends differ slightly between recognitions
+        self.assertFalse(self.capture.pending_interim)
+
+    async def test_a_final_without_timing_never_resolves_an_abandoned_partial(self):
+        self.capture.observe_provider_transcript('Confirmed.',True,start=95.0,end=96.0,word_end=96.0)
+        self.partial('one two three four',100.0,104.0)
+        self.capture.recognizer_restarted()
+        self.capture.observe_provider_transcript('one two three four',True)   # unknown timing proves nothing
+        self.assertTrue(self.capture.pending_interim)
+        with self.assertRaisesRegex(CaptureUnavailable,'TRANSCRIPT_PENDING'):
+            await self.capture.drain(self.session,'FINISH',str(uuid4()))
+        # The learner may still explicitly save only the confirmed speech, which records that choice.
+        await self.capture.drain(self.session,'FINISH',str(uuid4()),accept_unresolved=True)
+        self.assertEqual(self.chunks(),['Confirmed.','one two three four'])
+        self.assertEqual([b['kind'] for p,b in self.sent if p.endswith('/transcript-issues')],['UNCONFIRMED_ACCEPTED'])
+
+    async def test_an_untimed_partial_is_bounded_by_the_speech_its_stream_heard(self):
+        self.capture.observe_speech_start(100.0)
+        self.capture.observe_provider_transcript('one two three four',False)
+        self.capture.observe_speech_end(104.0)
+        self.capture.recognizer_restarted(at=110.0)
+        self.final('one two',100.0,102.0)
+        self.assertTrue(self.capture.pending_interim)
+        self.final('three four',102.1,103.7)              # voice-activity end is matched within its margin
+        self.assertFalse(self.capture.pending_interim)
+
+    async def test_an_untimed_partial_during_speech_is_bounded_by_the_restart(self):
+        self.capture.observe_speech_start(100.0)
+        self.capture.observe_provider_transcript('one two',False)
+        self.capture.recognizer_restarted(at=103.0)       # the learner is still speaking
+        self.final('one two',100.0,102.0)
+        self.assertTrue(self.capture.pending_interim)
+        self.final('three',102.1,102.8)
+        self.assertFalse(self.capture.pending_interim)
+
+    async def test_words_a_shorter_final_left_out_are_pending_only_after_a_restart(self):
+        self.partial('one two three four',100.0,104.0)
+        self.final('one two',100.0,102.0)                 # the provider's next segment would carry 'three four'
+        self.assertFalse(self.capture.pending_interim)
+        self.capture.recognizer_restarted()               # but the stream was replaced before it did
+        self.assertTrue(self.capture.pending_interim)
+        self.final('three four',102.1,104.0)
+        self.assertFalse(self.capture.pending_interim)
+
+    async def test_words_a_replacement_s_shorter_final_leaves_out_are_pending_at_once(self):
+        # Independent review: the first stream failed without a partial, so nothing was abandoned at the restart;
+        # the replacement's partial then reached 'four' but its final stopped at 'two'. Until another restart
+        # moved the tail to the abandoned partials, Finish saved without it.
+        self.capture.observe_speech_start(100.0)
+        self.capture.recognizer_restarted(at=101.0)
+        self.partial('one two three four',100.0,104.0)
+        self.capture.observe_speech_end(104.0)
+        self.final('one two',100.0,102.0)
+        self.assertEqual(self.capture.abandoned_interims,[])
+        self.assertTrue(self.capture.pending_interim)
+        with self.assertRaisesRegex(CaptureUnavailable,'TRANSCRIPT_PENDING'):
+            await self.capture.drain(self.session,'FINISH',str(uuid4()))
+        self.assertEqual([p for p,_ in self.sent if p.endswith('/receipts')],[])
+        self.assertTrue(self.capture.accepting)
+        self.later(.03,lambda:self.final('three four',102.1,104.0))
+        ack=await self.capture.drain(self.session,'FINISH',str(uuid4()))
+        self.assertEqual(ack['action'],'FINISH')
+        self.assertEqual(self.chunks(),['one two','three four'])
+
+    async def test_saving_without_a_replacement_s_left_out_words_is_an_explicit_recorded_choice(self):
+        self.capture.recognizer_restarted(at=101.0)
+        self.partial('one two three four',100.0,104.0)
+        self.final('one two',100.0,102.0)
+        await self.capture.drain(self.session,'FINISH',str(uuid4()),accept_unresolved=True)
+        self.assertEqual(self.chunks(),['one two'])
+        self.assertEqual([b['kind'] for p,b in self.sent if p.endswith('/transcript-issues')],['UNCONFIRMED_ACCEPTED'])
+
+    async def test_recovery_ends_with_its_answer(self):
+        self.capture.recognizer_restarted(at=99.0)
+        self.final('uh, not sure',98.0,99.5)
+        await self.capture.drain(self.session,'SKIP',str(uuid4()))
+        self.assertFalse(self.capture.recovering)
+        self.capture.accepting=True
+        self.partial('one two three four',100.0,104.0)
+        self.final('one two',100.0,102.0)                 # an ordinary revision on an uninterrupted stream
+        self.assertFalse(self.capture.pending_interim)
+
+    async def test_a_later_final_of_the_same_stream_resolves_words_a_shorter_final_left_out(self):
+        self.partial('one two three four',100.0,104.0)
+        self.final('one two',100.0,102.0)
+        self.final('three four',102.1,104.0)
+        self.capture.recognizer_restarted()
+        self.assertFalse(self.capture.pending_interim)
+
+    async def test_growing_interims_of_one_segment_keep_its_furthest_word(self):
+        self.partial('one',100.0,101.0)
+        self.partial('one two three',100.02,103.0)
+        self.partial('one two',100.0,102.0)               # a revised hypothesis never shrinks the extent
+        self.assertEqual(self.capture.open_interims,[[100.0,103.0]])
+        self.capture.recognizer_restarted()
+        self.final('one two',100.0,102.0)
+        self.assertTrue(self.capture.pending_interim)
+
+    async def test_an_unresolved_tail_never_carries_into_the_next_answer(self):
+        self.capture.observe_provider_transcript('uh, not sure',True,start=99.0,end=99.5,word_end=99.5)
+        self.partial('one two three four',100.0,104.0)
+        self.capture.recognizer_restarted()
+        await self.capture.drain(self.session,'SKIP',str(uuid4()))
+        self.assertFalse(self.capture.pending_interim)
+        self.assertEqual((self.capture.abandoned_interims,self.capture.truncated),([],[]))
+
     async def test_words_after_a_mid_speech_final_inside_the_vad_tail_get_a_longer_settle(self):
         self.capture.observe_speech_start()
         self.capture.observe_provider_transcript('First clause.',True)  # VAD stays on: the learner keeps talking

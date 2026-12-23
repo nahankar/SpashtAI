@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { createReadStream, existsSync, statSync } from 'node:fs'
+import { createInterface } from 'node:readline'
 import type { BrowserContext, Page } from 'playwright'
 import { getScenario } from './candidate/scenarios.js'
 import type { ProviderConfig } from './config.js'
@@ -110,11 +111,32 @@ export function registrationItem(logText: string, logModifiedMs: number, agent: 
   return { name, ok: true, level: 'observed-registered', detail: `registered with ${reg[1]} after its latest start${agent?.pid ? ` (pid ${agent.pid} alive)` : ''}; dispatch and audio are only proven by a live run` }
 }
 
-export function readLog(path: string | undefined): { text: string; modifiedMs: number } | null {
+/** Scan lifecycle evidence across the log; session chatter must not age out worker registration. */
+export async function readLog(path: string | undefined): Promise<{ text: string; modifiedMs: number } | null> {
   if (!path || !existsSync(path) || !statSync(path).isFile()) return null
-  const size = statSync(path).size
-  const text = readFileSync(path).subarray(Math.max(0, size - 2_000_000)).toString('utf8')
-  return { text, modifiedMs: statSync(path).mtimeMs }
+  const input = createReadStream(path, { encoding: 'utf8' })
+  const lines = createInterface({ input, crlfDelay: Infinity })
+  let started = false, registration = '', failure = '', following = 0
+  try {
+    for await (const line of lines) {
+      if (/starting worker/.test(line)) { started = true; registration = ''; failure = ''; following = 0 }
+      const index = line.lastIndexOf('registered worker')
+      if (index >= 0) {
+        // Retain the same 400-character registration context used by registrationItem, including
+        // wrapped JSON, without retaining transcripts or a growing session log in memory.
+        const limit = 'registered worker'.length + 400
+        registration = line.slice(index, index + limit)
+        following = limit - registration.length
+        failure = ''
+      } else if (following > 0) {
+        const next = ('\n' + line).slice(0, following)
+        registration += next; following -= next.length
+      }
+      const failed = line.match(/failed to connect|worker shutting down|process exiting.*worker/i)
+      if (registration && failed) failure = failed[0]
+    }
+  } finally { lines.close(); input.destroy() }
+  return { text: `${started ? 'starting worker\n' : ''}${registration}\n${failure}`, modifiedMs: statSync(path).mtimeMs }
 }
 
 interface InterviewOptions { coverage?: Array<{ track: string; experienceBand: string; difficulty: string; count: number }>; conversationAvailable?: boolean; durations?: { allowed: Array<number | null> } }
@@ -154,9 +176,9 @@ export async function accessItems(page: Page, context: BrowserContext, api: stri
         items.push({ name: `Interview coverage for ${id}`, ok: (cover?.count ?? 0) >= need, level: 'configured',
           detail: cover ? `default selection ${cover.track} / ${cover.band}: ${cover.count} reviewed question(s); scenario needs ≥ ${need}` : 'no reviewed questions', remedy: (cover?.count ?? 0) >= need ? undefined : 'publish more fictional bank questions for the default selection' })
         if (scenario.interviewMode) {
-          const automatic = options.conversationAvailable === true
-          items.push({ name: `Interview mode for ${id}`, ok: (scenario.interviewMode === 'automatic') === automatic, level: 'access',
-            detail: `account ${automatic ? 'has' : 'does not have'} automatic conversation; scenario needs ${scenario.interviewMode}`,
+          const mode = typeof options.conversationAvailable === 'boolean' ? (options.conversationAvailable ? 'automatic' : 'manual') : 'unknown'
+          items.push({ name: `Interview mode for ${id}`, ok: mode === scenario.interviewMode, level: 'access',
+            detail: `application reports ${mode} mode; scenario needs ${scenario.interviewMode}`,
             remedy: scenario.interviewMode === 'manual' ? 'use the manual Interview account (no interview_conversation access)' : 'grant interview_conversation to this account' })
         }
         if (scenario.practiceMinutes && options.durations && !options.durations.allowed.includes(scenario.practiceMinutes)) {

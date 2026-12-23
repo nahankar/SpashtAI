@@ -1,16 +1,18 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { apiOriginGuard } from '../src/browser/guard.js'
 import { AppApi, BlockedError, type Check } from '../src/adapters/types.js'
-import { accessItems, defaultCoverage, registrationItem, targetingItems } from '../src/preflight.js'
-import { judge, sameUrl, type ComponentProvenance } from '../src/provenance.js'
+import { accessItems, defaultCoverage, readLog, registrationItem, targetingItems } from '../src/preflight.js'
+import { findAgents, gitState, judge, sameUrl, type ComponentProvenance } from '../src/provenance.js'
 import { classify } from '../src/report/report.js'
 import { Evidence } from '../src/report/evidence.js'
 import { settings, workflowOutcome } from '../src/workflow.js'
-import { attributeStop, liveAudioChecks } from '../src/run.js'
+import { attributeStop, liveAudioChecks, runSession } from '../src/run.js'
+import type { RunConfig } from '../src/config.js'
 
 const dirs: string[] = []
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }) })
@@ -40,11 +42,59 @@ describe('frontend bound to another or production API', () => {
     await guard(asset as never)
     expect(asset.continued).toBe(true)
   })
-  it('refuses non-local API calls from a local target even without an expected API', async () => {
+  it.each([
+    ['http://localhost:49999/SESSIONS', true],
+    ['http://localhost:49999/Sessions/abc', true],
+    ['http://localhost:49999/API/interviews/runs', true],
+    ['https://api.spasht.ai/Api/auth/me', true],
+    ['https://api.spasht.ai/API', true],
+    ['http://localhost:4000/API/interviews/runs', false],
+    ['http://localhost:4000/SESSIONS', false],
+    ['https://cdn.example.com/APIdocs/logo.svg', false],
+    ['https://cdn.example.com/SessionsGuide.png', false],
+    ['https://cdn.example.com/assets/API/font.woff', false],
+  ])('matches app route prefixes case-insensitively at path boundaries (%s)', async (url, refused) => {
     const seen: string[] = []
-    const r = route('https://api.spasht.ai/api/sessions')
-    await apiOriginGuard({ targetKind: 'local' }, o => seen.push(o))(r as never)
-    expect(r.aborted).toBe(true)
+    const r = route(url)
+    await apiOriginGuard({ apiUrl: 'http://localhost:4000', targetKind: 'local' }, o => seen.push(o))(r as never)
+    expect({ aborted: r.aborted, continued: r.continued }).toEqual({ aborted: refused, continued: !refused })
+    expect(seen).toEqual(refused ? [new URL(url).origin] : [])
+  })
+  it('refuses production API calls from staging even when production is permitted', async () => {
+    const guard = apiOriginGuard({ apiUrl: 'https://staging-api.example.com/api', targetKind: 'remote', allowProduction: true }, () => undefined)
+    const wrong = route('https://api.spasht.ai/api/sessions')
+    const wrongCase = route('https://api.spasht.ai/API/interviews/runs')
+    const matching = route('https://staging-api.example.com:443/sessions')
+    const matchingCase = route('https://staging-api.example.com/Sessions')
+    for (const r of [wrong, wrongCase, matching, matchingCase]) await guard(r as never)
+    expect([wrong.aborted, wrongCase.aborted]).toEqual([true, true])
+    expect([matching.continued, matchingCase.continued]).toEqual([true, true])
+  })
+  it.each([
+    [undefined, 'http://localhost:5173', /Expected API is required/],
+    ['ftp://localhost:4000', 'http://localhost:5173', /absolute HTTP/],
+    ['https://staging-api.example.com', 'http://localhost:5173', /requires a local/],
+    ['https://api.spasht.ai', 'https://staging.example.com', /allow-production/],
+    ['https://api.spasht.ai', 'https://spasht.ai', /allow-production/],
+  ])('refuses unsafe programmatic configuration (%s, %s) before creating evidence', async (apiUrl, targetUrl, message) => {
+    const outputDir = tmp()
+    // Simulate untyped entry points and stale callers as well as an incorrect caller-supplied target kind.
+    await expect(runSession({ targetUrl, targetKind: 'remote', apiUrl, outputDir } as RunConfig)).rejects.toThrow(message)
+    expect(readdirSync(outputDir)).toEqual([])
+  })
+  it.each([
+    [[], '', /Expected API is required/, 64],
+    [['--api-url', 'not-a-url'], '', /absolute HTTP/, 64],
+    [[], 'http://localhost:4000', /No browser session file/, 2],
+    [['--api-url', 'http://localhost:4000'], 'not-a-url', /No browser session file/, 2],
+  ] as const)('validates direct run flags and environment before launch (%j, %s)', (args, apiUrl, message, code) => {
+    const cwd = tmp()
+    const result = spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), fileURLToPath(new URL('../src/cli.ts', import.meta.url)), 'run', '--target', 'http://localhost:5173', '--auth-file', join(cwd, 'absent.json'), ...args],
+      { cwd, env: { ...process.env, VTC_API_URL: apiUrl }, encoding: 'utf8', timeout: 5000 })
+    expect(result.error).toBeUndefined()
+    expect(result.status).toBe(code)
+    expect(result.stderr + result.stdout).toMatch(message)
+    if (code === 64) expect(readdirSync(cwd)).toEqual([])
   })
   it('flags a web process configured for another API during preflight', () => {
     const stack: ComponentProvenance[] = [
@@ -73,11 +123,17 @@ describe('workspace scope never falls back to Personal', () => {
     const page = { on: (_: string, fn: (req: unknown) => void) => listeners.push(fn), url: () => pageUrl, evaluate: async () => 'token' }
     const calls: string[] = []
     const context = { request: { get: async (url: string) => { calls.push(url); return { status: () => 200, ok: () => true, headers: () => ({}), body: async () => Buffer.alloc(0), json: async () => ({}) } } } }
-    const api = new AppApi(page as never, context as never, 'northwind')
+    const api = new AppApi(page as never, context as never, 'http://localhost:4000', 'northwind')
+    for (const fn of listeners) fn({ url: () => 'https://api.spasht.ai/api/x', headers: () => ({}) })
     if (headers) for (const fn of listeners) fn({ url: () => 'http://localhost:4000/api/x', headers: () => headers })
     else for (const fn of listeners) fn({ url: () => 'http://localhost:4000/api/x', headers: () => ({}) })
     return { api, calls }
   }
+  it('learns scope only from the expected API even when another API request is observed first', async () => {
+    const { api, calls } = fakeApi('http://localhost:5173/w/northwind/interviews', { 'x-spasht-workspace': 'scope' })
+    await api.get('/api/interviews/runs')
+    expect(calls).toEqual(['http://localhost:4000/api/interviews/runs'])
+  })
   it('refuses diagnostics when the workspace scope was never observed', async () => {
     const { api, calls } = fakeApi('http://localhost:5173/w/northwind/interviews', null)
     await expect(api.get('/api/interviews/runs')).rejects.toBeInstanceOf(BlockedError)
@@ -118,6 +174,15 @@ describe('authentication and product access', () => {
     expect(items.find(i => i.name === 'Interview coverage for manual-interview')?.ok).toBe(false)
     expect(items.find(i => i.name === 'Interview mode for manual-interview')?.ok).toBe(false)
   })
+  it.each([undefined, null, 'false', 0])('never interprets unknown conversation access %s as manual mode', async conversationAvailable => {
+    const b = fakeBrowser({
+      '/api/auth/me': { status: 200 },
+      '/api/interviews/options': { status: 200, body: { conversationAvailable } },
+      '/api/interviews/runs': { status: 200, body: { runs: [] } },
+    })
+    const items = await accessItems(b.page, b.context, 'http://localhost:4000', ['manual-interview'], {})
+    expect(items.find(i => i.name === 'Interview mode for manual-interview')).toMatchObject({ ok: false, detail: expect.stringContaining('unknown') })
+  })
   it('counts the default Interview selection the way the setup page does', () => {
     expect(defaultCoverage({ coverage: [
       { track: 'Other', experienceBand: '2-5', difficulty: 'Simple', count: 9 },
@@ -125,6 +190,20 @@ describe('authentication and product access', () => {
       { track: 'Automation Testing', experienceBand: '0-2', difficulty: 'Medium', count: 3 },
       { track: 'Automation Testing', experienceBand: '2-5', difficulty: 'Medium', count: 7 },
     ] })).toEqual({ track: 'Automation Testing', band: '0-2', count: 5 })
+  })
+})
+
+describe('release provenance fault detection', () => {
+  it.each(['', 'partial-stall-repeatedly'])('reports agent fault activity without exposing the fault value (%s)', fault => {
+    const exec = (cmd: string, args: string[]) => {
+      if (cmd === 'ps' && args[0] === '-axo') return '123 python main.py dev'
+      if (cmd === 'ps' && args[0] === 'eww') return `python main.py dev LIVEKIT_URL=ws://localhost:7940 SERVER_URL=http://localhost:4610 SPASHTAI_DEV_STT_FAULT=${fault}`
+      return ''
+    }
+    const agents = findAgents('ws://localhost:7940', exec)
+    expect(agents).toHaveLength(1)
+    expect(agents[0].recoveryFaultActive).toBe(Boolean(fault))
+    expect(agents[0].targets).not.toHaveProperty('SPASHTAI_DEV_STT_FAULT')
   })
 })
 
@@ -142,13 +221,66 @@ describe('agent registration is observed, never inferred', () => {
     expect(registrationItem('starting worker\nregistered worker {"url": "ws://localhost:7980"}\nfailed to connect to livekit', now, agent, 'ws://localhost:7980').ok).toBe(false)
     expect(registrationItem('starting worker\nregistered worker {"url": "ws://localhost:7980"}', now - 3_600_000, agent, 'ws://localhost:7980').ok).toBe(false)
   })
+  const noise = ('session audio diagnostic ' + 'x'.repeat(200) + '\n').repeat(10_000)
+  const registered = 'starting worker\nregistered worker {"url": "ws://localhost:7980"}\n'
+  it.each([
+    ['registration before more than 2 MB of session logs', registered + noise, true],
+    ['a later worker start without registration', registered + noise + 'starting worker\n', false],
+    ['a later worker registered elsewhere', registered + noise + 'starting worker\nregistered worker {"url":"ws://localhost:7880"}\n', false],
+    ['a later connection failure', registered + noise + 'failed to connect to livekit\n', false],
+    ['a later shutdown', registered + noise + 'worker shutting down\n', false],
+    ['a later worker exit', registered + noise + 'process exiting for worker\n', false],
+    ['a subsequent registration after a connection failure', registered + 'failed to connect\n' + noise + 'registered worker {"url":"ws://localhost:7980"}\n', true],
+    ['wrapped registration JSON', 'starting worker\nregistered worker\n{"url":"ws://localhost:7980"}\n' + noise, true],
+    ['registration with no worker start', 'registered worker {"url":"ws://localhost:7980"}\n' + noise, false],
+  ])('streams long logs and preserves %s', async (_name, contents, ok) => {
+    const file = join(tmp(), 'agent.log'); writeFileSync(file, contents)
+    const log = await readLog(file)
+    expect(log).not.toBeNull()
+    expect(log!.text.length).toBeLessThan(600)
+    expect(registrationItem(log!.text, log!.modifiedMs, agent, 'ws://localhost:7980').ok).toBe(ok)
+    expect(registrationItem(log!.text, now - 3_600_000, agent, 'ws://localhost:7980').ok).toBe(false)
+  })
+  it('does not fabricate evidence for missing files or directories', async () => {
+    expect(await readLog(undefined)).toBeNull()
+    expect(await readLog(join(tmp(), 'missing.log'))).toBeNull()
+    expect(await readLog(tmp())).toBeNull()
+  })
 })
 
 describe('application provenance', () => {
+  it.each([
+    ['clean checkout', undefined, 'verified'],
+    ['tracked source edit', 'web/app.ts', 'unverified'],
+    ['untracked source', 'web/active.ts', 'unverified'],
+    ['ignored private file', 'web/runs/private.wav', 'verified'],
+    ['unrelated tracked edit', 'agent/main.py', 'verified'],
+    ['unrelated untracked file', 'agent/fault.py', 'verified'],
+  ] as const)('checks only non-ignored changes in the component: %s', (_case, change, verdict) => {
+    const root = tmp()
+    const git = (...args: string[]) => execFileSync('git', ['-C', root, ...args], {
+      encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+    })
+    git('init', '--quiet', '--template=')
+    git('config', 'status.showUntrackedFiles', 'no')
+    mkdirSync(join(root, 'web/runs'), { recursive: true })
+    mkdirSync(join(root, 'agent'))
+    writeFileSync(join(root, '.gitignore'), 'web/runs/\n')
+    writeFileSync(join(root, 'web/app.ts'), 'export const base = 1\n')
+    writeFileSync(join(root, 'agent/main.py'), 'base = 1\n')
+    git('add', '--', '.gitignore', 'web/app.ts', 'agent/main.py')
+    git('-c', 'user.name=Voice Fixture', '-c', 'user.email=voice-fixture@example.invalid', 'commit', '--quiet', '-m', 'fixture')
+    if (change) writeFileSync(join(root, change), 'changed\n')
+    const state = gitState(join(root, 'web'))
+    expect(state?.dirty).toBe(verdict === 'unverified')
+    expect(judge({ ...state, processStartedAt: '2099-01-01T00:00:00Z' }).status).toBe(verdict)
+  })
+
   it('never verifies a dirty tree or a process older than the last HEAD movement', () => {
     expect(judge({ commit: 'abc', dirty: true, processStartedAt: '2026-11-04T06:00:00Z', headMovedAt: '2026-11-04T05:00:00Z' }).status).toBe('unverified')
     expect(judge({ commit: 'abc', dirty: false, processStartedAt: '2026-11-04T04:00:00Z', headMovedAt: '2026-11-04T05:00:00Z' }).status).toBe('unverified')
     expect(judge({ commit: undefined, dirty: false }).status).toBe('unknown')
+    expect(judge({ commit: 'abc', processStartedAt: '2026-11-04T06:00:00Z', headMovedAt: '2026-11-04T05:00:00Z' }).status).toBe('unverified')
     expect(judge({ commit: 'abc', dirty: false, processStartedAt: '2026-11-04T06:00:00Z', headMovedAt: '2026-11-04T05:00:00Z' }).status).toBe('verified')
     // A later commit elsewhere keeps a component verified only if its own source tree is unchanged.
     expect(judge({ commit: 'abc', dirty: false, processStartedAt: '2026-11-04T04:00:00Z', headMovedAt: '2026-11-04T05:00:00Z', start: { rev: 'f'.repeat(40), sameTree: true } }).status).toBe('verified')
@@ -168,6 +300,7 @@ describe('limits, timeouts and interruption', () => {
     expect(() => settings(['test', ...base, '--output', '/tmp/elsewhere'], {}, cwd)).toThrow(/runs directory/)
     expect(() => settings(['test', ...base, '--scenario', 'nope'], {}, cwd)).toThrow(/Unknown scenario/)
     expect(settings(['test', ...base, '--scenario', 'manual-interview'], {}, cwd).scenarios).toEqual(['manual-interview'])
+    expect(() => settings(['test', ...base, '--api-url', 'https://staging-api.example.com', '--allow-production'], {}, cwd)).toThrow(/requires a local/)
   })
   it('never reports a workflow with no completed scenarios as passed', () => {
     expect(workflowOutcome(true, 'test', [])).toBe('not-passed')

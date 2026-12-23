@@ -8,11 +8,11 @@ import time
 from urllib.parse import quote, urlencode
 from uuid import uuid4
 import aiohttp
-from livekit.agents import Agent, stt, room_io
+from livekit.agents import Agent, room_io
 from livekit import rtc
 from interview_capture import CaptureUnavailable, InterviewCapture, parse_control
 from interview_coordinator import InterviewCoordinator, ServerRefused
-from interview_audio import ProviderClock, RecognizerWatch, dev_stt_fault, inject_stt_fault, keep_interview_audio_alive, supervise_recognizer, INTERVIEW_SAMPLE_RATE
+from interview_audio import RecognizerWatch, ReplayBoundary, dev_stt_fault, inject_stt_fault, keep_interview_audio_alive, recognized, supervise_recognizer, INTERVIEW_SAMPLE_RATE
 from voice_backends import VoiceBackendConfig, build_interview_session
 from supervised_stt import keep_session_through_provider_errors
 
@@ -114,6 +114,8 @@ async def run_interview_voice(ctx, participant, session_id: str, segment_id: str
         stt_fault = dev_stt_fault()
 
         def recognition_issue(kind: str, detail: dict):
+            if kind == "restarted":
+                capture.recognizer_restarted()
             if conversing():
                 coordinator.recognition_event(kind, detail)
             # Durable integrity record on the affected answer: a confirmed gap (speech seconds beyond the replay
@@ -150,34 +152,25 @@ async def run_interview_voice(ctx, participant, session_id: str, segment_id: str
 
             async def stt_node(self, audio, model_settings):
                 # Each recognizer stream gets its own clock; question changes, and a stream that stops
-                # returning results while the learner speaks, restart the stream.
-                clock = ProviderClock(time.time())
-
-                def opened(at: float):
-                    nonlocal clock
-                    clock = ProviderClock(at)
-
+                # returning results while the learner speaks, restart the stream. Every result is timed once, and a
+                # replacement's possible repeat of committed speech is logged.
+                results = ReplayBoundary(label="interview")
                 recognizer_watch.new_stream()
                 keep_session_through_provider_errors(self)
                 open_stream = lambda frames: Agent.default.stt_node(self, frames, model_settings)
                 if stt_fault:
                     open_stream = inject_stt_fault(open_stream, stt_fault)
-                async for event in supervise_recognizer(keep_interview_audio_alive(audio), open_stream, recognizer_watch, opened,
-                        on_issue=recognition_issue):
-                    if isinstance(event, stt.SpeechEvent) and event.alternatives:
-                        alternative = event.alternatives[0]
-                        has_words = bool(alternative.text and alternative.text.strip())
-                        timing = clock.timing(alternative)
-                        final = event.type == stt.SpeechEventType.FINAL_TRANSCRIPT
-                        if final or (event.type == stt.SpeechEventType.INTERIM_TRANSCRIPT and has_words):
-                            recognizer_watch.result(final, timing.get("word_end") or timing.get("end"))
-                        if event.type == stt.SpeechEventType.FINAL_TRANSCRIPT:
-                            capture.observe_provider_transcript(alternative.text, True, **timing)
-                            if conversing():
-                                coordinator.on_transcript(True, has_words)
-                        elif event.type == stt.SpeechEventType.INTERIM_TRANSCRIPT:
-                            capture.observe_provider_transcript(alternative.text, False, **timing)
-                            if conversing() and has_words:
+                async for event in supervise_recognizer(keep_interview_audio_alive(audio), results.wrap(open_stream), recognizer_watch,
+                        results.opened, on_issue=recognition_issue, on_stream=results.streamed, on_replay=results.replaying,
+                        label="interview"):
+                    if (result := recognized(event)) is not None:
+                        if result.final or result.has_words:
+                            recognizer_watch.result(result.final, result.covered_until)
+                        capture.observe_provider_transcript(result.text, result.final, **result.timing)
+                        if conversing():
+                            if result.final:
+                                coordinator.on_transcript(True, result.has_words)
+                            elif result.has_words:
                                 coordinator.on_transcript(False)
                     yield event
 

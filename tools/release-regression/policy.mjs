@@ -1,14 +1,33 @@
+const interview = (scenario, mode = 'automatic') => Object.freeze({ scenario, mode });
+const confident = interview('confident-interview');
+const manual = interview('manual-interview', 'manual');
+const hesitant = interview('hesitant-interview');
+const silence = interview('silence-interview');
+const elevate = Object.freeze({ scenario: 'elevate-learner', mode: null });
+const scope = (id, stack, context, scenarios) => Object.freeze({ id, stack, context, scenarios: Object.freeze(scenarios) });
+
+const matrix = Object.freeze([
+  scope('personal', 'primary', 'personal', [confident, manual, hesitant, silence, elevate]),
+  scope('organization-primary', 'primary', 'organization', [confident, hesitant, silence, elevate]),
+  scope('organization-manual', 'organizationManual', 'organization', [manual]),
+]);
+
+export const preflightId = scope => `voice-preflight-${scope.id}`;
+export const voiceId = (scope, scenario) => `voice-${scope.id}-${scenario}`;
+
 // Changing required coverage changes the signed policy digest and needs a new run.
 export const policy = Object.freeze({
-  version: 2,
+  version: 3,
   maxAgeHours: 24,
   stages: ['gate-tests', 'production-role-permissions', 'server-build', 'web-typecheck', 'web-build', 'server-tests', 'web-tests',
-    'agent-tests', 'voice-tool-typecheck', 'voice-tool-tests', 'voice-personal', 'voice-organization', 'production-role-permissions-final'],
+    'agent-tests', 'voice-tool-typecheck', 'voice-tool-tests',
+    ...matrix.map(preflightId), ...matrix.flatMap(scope => scope.scenarios.map(({ scenario }) => voiceId(scope, scenario))),
+    'production-role-permissions-final'],
   productionRole: Object.freeze({ host: '13.219.136.19', sshUser: 'ubuntu',
     python: '/opt/spashtai/apps/agent/.venv/bin/python',
     roleArn: 'arn:aws:iam::465532803842:role/SpashtAI-EC2-Role', instanceId: 'i-0ee888fefd3dbc4ad',
     region: 'us-east-1', model: 'amazon.nova-lite-v1:0' }),
-  scenarios: ['confident-interview', 'manual-interview', 'hesitant-interview', 'silence-interview', 'elevate-learner'],
+  matrix,
   // These four provider fault cases require a separately hosted HTTP emulator.
   // Normal evaluation/feedback is required by the real voice scenarios.
   optionalServerCases: [{ file: 'interview-practice-database.test.ts', name: 'runs the actual learner worker and Bedrock SDK over local HTTP:' }],

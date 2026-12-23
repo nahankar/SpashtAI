@@ -138,7 +138,7 @@ export function instrumentPage(cfg: InjectConfig): void {
     /** Starts utterance `id`, or appends a chunk to it. `last` closes it; mic_play_end fires when audio runs out. */
     async play(id: string, b64: string, last = true) {
       const { ctx, dest } = ensureMic()
-      if (ctx.state !== 'running') await ctx.resume().catch(() => undefined)
+      if (ctx.state !== 'running') await ctx.resume()
       const bin = atob(b64)
       const bytes = new Uint8Array(bin.length)
       for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)

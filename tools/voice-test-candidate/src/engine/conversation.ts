@@ -1,3 +1,4 @@
+import { abortable } from '../abortable.js'
 import type { Utterance } from '../browser/bridge.js'
 import type { Decision } from '../candidate/brain.js'
 
@@ -10,7 +11,7 @@ export interface EnginePorts {
   /** Resolves once the first chunk of the reply is ready; the rest keeps synthesizing while it plays. */
   synthesize(text: string, turn: number, signal?: AbortSignal): Promise<{ audio: AsyncIterable<Buffer>; meta: Promise<Record<string, unknown>> }>
   play(id: string, audio: AsyncIterable<Buffer>): Promise<{ startEpoch: number; micOpenAtStart: boolean; finished: Promise<{ stopped: boolean; epochMs: number; underruns?: number }> }>
-  stop(id: string): Promise<void>
+  stop(id: string): void | Promise<void>
   /** Whether the application currently has its microphone track enabled (the "listening" indicator). */
   micOpen(): Promise<boolean>
   appSpeaking(): boolean
@@ -77,6 +78,7 @@ export interface TurnRecord {
   deliberateSilenceMs?: number
   appSpokeDuringSilence?: boolean
   audioMeta?: Record<string, unknown>
+  audioError?: string
   /** Voiced audio actually carried by the app's microphone track while this reply played (failure evidence). */
   micTrackVoicedMs?: number
   /** Best match of this spoken reply in the application's saved transcript (word recall 0–1). */
@@ -148,15 +150,24 @@ export class ConversationEngine {
   }
 
   /** Waits (bounded) for recognition of utterances that arrived after the conversation stopped. */
-  async settleLate(timeoutMs: number): Promise<void> {
-    await Promise.race([Promise.allSettled(this.late), new Promise(r => setTimeout(r, timeoutMs))])
+  async settleLate(timeoutMs: number, signal: AbortSignal): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await abortable(Promise.race([Promise.allSettled(this.late), new Promise(r => { timer = setTimeout(r, timeoutMs) })]), signal)
+    } finally { clearTimeout(timer) }
   }
 
   stop(reason: StopReason): void {
-    if (!this.stopReason) this.stopReason = reason
+    if (this.stopReason) return
+    this.stopReason = reason
     this.turnAbort?.abort(new Cancelled(reason.kind))
     this.runAbort.abort(new Cancelled(reason.kind))
-    if (this.playingId) void this.ports.stop(this.playingId)
+    if (this.playingId) this.stopPlayback(this.playingId)
+  }
+
+  private stopPlayback(id: string): void {
+    void Promise.resolve().then(() => this.ports.stop(id))
+      .catch(error => this.ports.log('candidate_stop_error', { id, error: String(error) }))
   }
 
   async run(): Promise<StopReason> {
@@ -168,7 +179,8 @@ export class ConversationEngine {
       if (now - this.startedAt >= this.opts.maxDurationMs) { this.stop({ kind: 'max_duration', detail: `reached ${Math.round(this.opts.maxDurationMs / 1000)} s limit` }); break }
       if (now - lastPoll >= this.opts.completionPollMs) {
         lastPoll = now
-        const done = await this.ports.completion().catch(() => null)
+        const done = await abortable(this.ports.completion(), this.runAbort.signal).catch(() => null)
+        if (this.stopReason) break
         if (done?.complete) { this.stop({ kind: 'natural', detail: done.reason ?? 'application signalled completion' }); break }
       }
       if (this.candidateTurns >= this.opts.maxTurns) { this.stop({ kind: 'max_turns', detail: `candidate spoke ${this.candidateTurns} times (limit ${this.opts.maxTurns})` }); break }
@@ -187,18 +199,17 @@ export class ConversationEngine {
       }
       await this.ports.sleep(100).catch(() => undefined)
     }
-    if (this.playingId) await this.ports.stop(this.playingId)
     return this.stopReason!
   }
 
   private boundedDecide(heard: string, signal: AbortSignal): Promise<Decision> {
     const limit = this.opts.decideTimeoutMs
-    if (!limit) return this.ports.decide(heard, signal)
+    if (!limit) return abortable(this.ports.decide(heard, signal), signal)
     let timer: ReturnType<typeof setTimeout> | undefined
     const bound = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error(`response generation did not settle within ${Math.round(limit / 1000)} s`)), limit)
     })
-    return Promise.race([this.ports.decide(heard, signal), bound]).finally(() => clearTimeout(timer))
+    return abortable(Promise.race([this.ports.decide(heard, signal), bound]), signal).finally(() => clearTimeout(timer))
   }
 
   private readyForTurn(now: number): boolean {
@@ -220,6 +231,7 @@ export class ConversationEngine {
     const abort = new AbortController()
     this.turnAbort = abort
     const signal = AbortSignal.any([abort.signal, this.runAbort.signal])
+    let handlingAudio = false
     const requeue = (why: string) => {
       // Keep what was heard: the next turn answers it together with whatever SpashtAI added.
       this.pending = [...segments, ...this.pending]
@@ -256,19 +268,26 @@ export class ConversationEngine {
       }
 
       const s0 = this.ports.now()
-      const audio = await this.ports.synthesize(decision.text, record.turn, signal)
+      handlingAudio = true
+      const synthesis = this.ports.synthesize(decision.text, record.turn, signal).then(audio => {
+        void audio.meta.catch(() => undefined) // Observe early rejection while gating or starting playback.
+        return audio
+      })
+      const audio = await abortable(synthesis, signal)
+      const metadataFailure = audio.meta.then(() => new Promise<never>(() => undefined))
+      const whileProducingAudio = <T>(work: Promise<T>) => abortable(Promise.race([work, metadataFailure]), signal)
       record.synthesisMs = this.ports.now() - s0
       const target = appSpeechEnd + this.opts.thinkDelayMs()
       const wait = target - this.ports.now()
-      if (wait > 0) await this.ports.sleep(wait, signal)
+      if (wait > 0) await whileProducingAudio(this.ports.sleep(wait, signal))
       if (this.speechStarts !== startsBefore || this.ports.appSpeaking()) throw new Cancelled('app resumed speaking before the reply')
 
       const gateStart = this.ports.now()
-      let open = await this.ports.micOpen()
+      let open = await whileProducingAudio(this.ports.micOpen())
       while (!open && this.ports.now() - gateStart < this.opts.micGateMs) {
-        await this.ports.sleep(200, signal)
+        await whileProducingAudio(this.ports.sleep(200, signal))
         if (this.speechStarts !== startsBefore) throw new Cancelled('app resumed speaking while the microphone was closed')
-        open = await this.ports.micOpen()
+        open = await whileProducingAudio(this.ports.micOpen())
       }
       if (!open) {
         record.suppressed = `application microphone stayed closed for ${this.opts.micGateMs} ms`
@@ -281,53 +300,72 @@ export class ConversationEngine {
       const id = `candidate-${String(nextTurn).padStart(3, '0')}`
       this.playingId = id
       this.candidateTurns = nextTurn
-      const played = await this.ports.play(id, audio.audio)
+      const starting = this.ports.play(id, audio.audio).then(played => {
+        void played.finished.catch(() => undefined)
+        return played
+      })
+      const played = await abortable(starting, signal)
       record.candidateStartEpoch = played.startEpoch
       record.micOpenAtStart = played.micOpenAtStart
       record.responseGapMs = Math.round(played.startEpoch - appSpeechEnd)
-      record.spoken = decision.text
       this.turns.push(record)
       this.ports.log('candidate_speech_start', { turn: record.turn, id, text: decision.text, responseGapMs: record.responseGapMs, micOpenAtStart: played.micOpenAtStart }, played.startEpoch)
       const overlapStart = this.speechStarts
+      const watch = new AbortController()
       const yieldWatch = (async () => {
         let overlapSince = 0
-        while (this.playingId === id) {
+        while (!watch.signal.aborted && !signal.aborted) {
           if (this.ports.appSpeaking() && this.speechStarts > overlapStart) {
             overlapSince ||= this.ports.now()
             if (this.ports.now() - overlapSince >= this.opts.yieldAfterMs) {
               this.ports.log('candidate_yielded_to_app', { turn: record.turn })
-              await this.ports.stop(id)
-              // Stop synthesizing the rest of the reply too.
               abort.abort(new Cancelled('yielded to SpashtAI'))
+              this.stopPlayback(id)
               return
             }
           } else overlapSince = 0
-          await this.ports.sleep(100).catch(() => undefined)
+          await this.ports.sleep(100, watch.signal)
         }
       })()
-      const finished = await played.finished
+      const playback = played.finished.then(async end => ({ ...end, meta: end.stopped ? {} : await audio.meta }))
+      const result = await whileProducingAudio(Promise.race([playback, yieldWatch.then(() => playback)]))
+        .catch(error => {
+          if (!signal.aborted || error !== signal.reason) throw error
+          return { stopped: true, epochMs: this.ports.now(), underruns: 0, meta: {} }
+        }).finally(() => watch.abort(new Cancelled('playback settled')))
       this.playingId = null
-      await yieldWatch
-      record.candidateEndEpoch = finished.epochMs
-      record.stoppedEarly = finished.stopped
-      record.audioMeta = { ...(await audio.meta.catch(() => ({}))), underruns: finished.underruns ?? 0 }
-      this.lastActivity = Math.max(this.lastActivity, finished.epochMs)
-      this.ports.log('candidate_speech_end', { turn: record.turn, id, stoppedEarly: finished.stopped }, finished.epochMs)
-      this.ports.commit(heard, finished.stopped ? `${decision.text} [cut off]` : decision.text)
-      if (this.ports.afterSpeech && !finished.stopped && !this.stopReason) {
-        const next = await this.ports.afterSpeech(nextTurn)
+      record.candidateEndEpoch = result.epochMs
+      record.stoppedEarly = result.stopped
+      record.audioMeta = { ...result.meta, underruns: result.underruns ?? 0 }
+      record.spoken = decision.text
+      handlingAudio = false
+      this.lastActivity = Math.max(this.lastActivity, result.epochMs)
+      this.ports.log('candidate_speech_end', { turn: record.turn, id, stoppedEarly: result.stopped }, result.epochMs)
+      this.ports.commit(heard, result.stopped ? `${decision.text} [cut off]` : decision.text)
+      if (this.ports.afterSpeech && !result.stopped && !this.stopReason) {
+        const next = await abortable(this.ports.afterSpeech(nextTurn), this.runAbort.signal)
         // The UI step may take a while (saving); its own activity is not SpashtAI silence.
         this.lastActivity = Math.max(this.lastActivity, this.ports.now())
         if (next.action === 'stop') this.stop(next.reason)
       }
     } catch (error) {
+      const id = this.playingId
       this.playingId = null
-      if (error instanceof Cancelled || signal.aborted) {
+      if (error instanceof Cancelled || (signal.aborted && error === signal.reason)) {
         if (!this.stopReason) requeue(error instanceof Error ? error.message : 'cancelled')
         return
       }
+      if (handlingAudio) {
+        record.audioError = error instanceof Error ? error.message : String(error)
+        if (record.candidateStartEpoch !== undefined) {
+          record.candidateEndEpoch = this.ports.now()
+          record.stoppedEarly = true
+        } else this.turns.push(record)
+        if (id) this.stopPlayback(id)
+      }
       throw error
     } finally {
+      abort.abort(new Cancelled('turn finished'))
       if (this.turnAbort === abort) this.turnAbort = null
     }
   }

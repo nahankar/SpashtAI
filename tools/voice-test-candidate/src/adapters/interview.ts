@@ -1,4 +1,5 @@
 import { navigateProduct } from '../browser/navigation.js'
+import { LocalRecoveryProbe } from './local-recovery-probe.js'
 import type { Page } from 'playwright'
 import type { ConversationEngine, StopReason } from '../engine/conversation.js'
 import { getScenario, SKIP_REPLY, type ManualStep, type Scenario } from '../candidate/scenarios.js'
@@ -28,6 +29,7 @@ export async function activateAudio(ctx: AdapterContext): Promise<void> {
 }
 
 export class InterviewAdapter implements ExperienceAdapter {
+  private readonly recoveryProbe = new LocalRecoveryProbe()
   readonly name = 'interview'
   private runId: string | null = null
   private sessionId: string | null = null
@@ -76,6 +78,7 @@ export class InterviewAdapter implements ExperienceAdapter {
       return { action: 'stop', reason: { kind: 'error', detail: `manual step ${turn}: ${control} stayed disabled`, source: 'application' } }
     }
     await button.click()
+    await this.recoveryProbe.afterFinish(ctx, turn)
     entry.actions.push(control)
     evidence.event('browser', 'manual_control_clicked', { turn, control })
     const wanted = step === 'skip-next' ? 'SKIPPED' : 'ANSWERED'
@@ -114,6 +117,7 @@ export class InterviewAdapter implements ExperienceAdapter {
   }
 
   async prepare(ctx: AdapterContext): Promise<void> {
+    this.recoveryProbe.prepare(ctx, 'interview', Boolean(this.plan))
     const { page, evidence, cfg } = ctx
     page.on('response', async res => {
       if (res.request().method() === 'POST' && /\/api\/interviews\/runs$/.test(new URL(res.url()).pathname) && res.ok()) {
@@ -259,7 +263,7 @@ export class InterviewAdapter implements ExperienceAdapter {
   }
 
   async verify(ctx: AdapterContext, engine: ConversationEngine): Promise<Check[]> {
-    const checks: Check[] = []
+    const checks: Check[] = this.recoveryProbe.checks()
     const add = (c: Check) => { checks.push(c); ctx.evidence.event('verify', c.name, { status: c.status, required: c.required, basis: c.basis, area: c.area, detail: c.detail }) }
     if (!this.runId) { add({ name: 'interview_run_identified', status: 'failed', required: true, basis: 'browser', area: 'app-data', detail: 'No run id was observed' }); return checks }
     const runRes = await ctx.api.get<Run>(`/api/interviews/runs/${encodeURIComponent(this.runId)}`)

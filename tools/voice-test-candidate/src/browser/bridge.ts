@@ -3,6 +3,7 @@ import { encodeWav, int16FromBase64, resample, type Pcm } from '../audio/pcm.js'
 import { EnergyVad, type VadOptions } from '../audio/vad.js'
 import { instrumentPage, type InjectConfig } from './inject.js'
 import type { Evidence } from '../report/evidence.js'
+import { abortable } from '../abortable.js'
 
 export const ANALYSIS_RATE = 16_000
 
@@ -34,6 +35,14 @@ export interface BridgeListener {
 }
 
 export interface PlayResult { startEpoch: number; durationMs: number; ctxState: string; mic: Array<{ id: string; enabled: boolean; readyState: string; muted: boolean }> }
+interface PlaybackEnd { stopped: boolean; epochMs: number; underruns: number }
+interface PendingPlay {
+  resolve(result: PlaybackEnd): void
+  reject(error: unknown): void
+  abort: AbortController
+  browserEnd?: PlaybackEnd
+  streamClosed?: boolean
+}
 
 /** Serializes the instrumentation function; tsx/esbuild may reference a `__name` helper the page lacks. */
 export function initScript(cfg: InjectConfig): string {
@@ -47,11 +56,9 @@ export function initScript(cfg: InjectConfig): string {
 export class AudioBridge {
   private streams = new Map<string, Stream>()
   private listeners: BridgeListener[] = []
-  private pendingPlays = new Map<string, (r: { stopped: boolean; epochMs: number; underruns: number }) => void>()
+  private pendingPlays = new Map<string, PendingPlay>()
   private utteranceCount = 0
-  /** Utterances stopped by the candidate (yield/cancel): their remaining chunks must never be sent. */
-  private stopped = new Set<string>()
-  page: Page | null = null
+  private page: Page | null = null
   readonly pageEvents: Array<Record<string, unknown>> = []
 
   constructor(private readonly evidence: Evidence, private readonly vadOptions: Omit<VadOptions, 'sampleRate'> = {}) {}
@@ -67,15 +74,43 @@ export class AudioBridge {
     await context.addInitScript({ content: initScript({ sampleRate: 48_000, bufferSize: 4096 }) })
   }
 
+  attach(page: Page): void {
+    this.page = page
+    const lostPage = () => {
+      for (const id of this.pendingPlays.keys()) this.failPlay(id, new Error('Browser page closed or crashed during candidate playback'))
+    }
+    page.once('close', lostPage)
+    page.once('crash', lostPage)
+  }
+
   private onPageEvent(event: Record<string, unknown>) {
     this.pageEvents.push(event)
     const { type, epochMs, ...rest } = event as { type: string; epochMs: number; id?: string; stopped?: boolean }
     if (type === 'mic_play_end') {
-      const resolve = this.pendingPlays.get(String(rest.id))
-      this.pendingPlays.delete(String(rest.id))
-      resolve?.({ stopped: Boolean(rest.stopped), epochMs, underruns: Number((rest as { underruns?: number }).underruns ?? 0) })
+      const id = String(rest.id)
+      const pending = this.pendingPlays.get(id)
+      if (pending) {
+        pending.browserEnd = { stopped: Boolean(rest.stopped), epochMs, underruns: Number((rest as { underruns?: number }).underruns ?? 0) }
+        this.finishPlay(id, pending)
+      }
     }
     this.evidence.event('browser', type, rest, epochMs)
+  }
+
+  private finishPlay(id: string, pending: PendingPlay): void {
+    if (!pending.streamClosed || !pending.browserEnd) return
+    this.pendingPlays.delete(id)
+    pending.resolve(pending.browserEnd)
+  }
+
+  private failPlay(id: string, error: unknown): boolean {
+    const pending = this.pendingPlays.get(id)
+    if (!pending) return false
+    this.pendingPlays.delete(id)
+    pending.reject(error)
+    pending.abort.abort(error)
+    this.evidence.event('tool', 'candidate_audio_stream_error', { id, error: error instanceof Error ? error.message : String(error) })
+    return true
   }
 
   private onChunk(chunk: { kind: 'incoming' | 'mic'; trackId: string; sampleRate: number; frames: number; epochMs: number; enabled: boolean; b64: string }) {
@@ -210,31 +245,70 @@ export class AudioBridge {
    * Plays one candidate utterance supplied as consecutive WAV chunks: the first chunk starts playback, later
    * chunks are scheduled gap-free behind it (an underrun is counted if synthesis falls behind playback).
    */
-  async play(id: string, chunks: AsyncIterable<Buffer> | Buffer): Promise<{ started: PlayResult; finished: Promise<{ stopped: boolean; epochMs: number; underruns: number }> }> {
-    if (!this.page) throw new Error('No page attached to the audio bridge')
+  async play(id: string, chunks: AsyncIterable<Buffer> | Buffer): Promise<{ started: PlayResult; finished: Promise<PlaybackEnd> }> {
+    if (!this.page || this.page.isClosed()) throw new Error('No open page attached to the audio bridge')
     const page = this.page
-    const finished = new Promise<{ stopped: boolean; epochMs: number; underruns: number }>(resolve => this.pendingPlays.set(id, resolve))
-    const iterator = (async function* () { if (Buffer.isBuffer(chunks)) yield chunks; else yield* chunks })()
-    const send = (wav: Buffer, last: boolean) =>
-      page.evaluate(([pid, b64, isLast]) => (window as any).__vtc.play(pid, b64, isLast), [id, wav.toString('base64'), last] as const) as Promise<PlayResult>
-    const first = await iterator.next()
-    if (first.done) throw new Error('No audio to play')
-    const started = await send(first.value, false)
+    const abort = new AbortController()
+    const finished = new Promise<PlaybackEnd>((resolve, reject) => this.pendingPlays.set(id, { resolve, reject, abort }))
+    // Streaming can fail before the caller has received the playback handle.
+    void finished.catch(() => undefined)
+    const iterator = Buffer.isBuffer(chunks) ? (async function* () { yield chunks })() : chunks[Symbol.asyncIterator]()
+    const nextChunk = () => abortable(Promise.resolve().then(() => { abort.signal.throwIfAborted(); return iterator.next() }), abort.signal)
+    const send = async (wav: Buffer) => {
+      const result = await abortable(page.evaluate(([pid, b64]) => (window as any).__vtc.play(pid, b64, false), [id, wav.toString('base64')] as const) as Promise<PlayResult>, abort.signal)
+      abort.signal.throwIfAborted()
+      if (result.ctxState !== 'running' || result.durationMs <= 0) throw new Error('Browser did not schedule candidate audio')
+      return result
+    }
+    const releaseIterator = () => {
+      void Promise.resolve().then(() => iterator.return?.()).catch(error => this.evidence.event('tool', 'candidate_audio_iterator_cleanup_error', { id, error: String(error) }))
+    }
+    let started: PlayResult
+    try {
+      const first = await nextChunk()
+      if (first.done) throw new Error('No audio to play')
+      started = await send(first.value)
+    } catch (error) {
+      if (this.failPlay(id, error)) this.requestBrowserStop(id)
+      releaseIterator()
+      throw error
+    }
     void (async () => {
       try {
-        for (let next = await iterator.next(); !next.done && !this.stopped.has(id); next = await iterator.next()) await send(next.value, false)
+        for (let next = await nextChunk(); !next.done; next = await nextChunk()) {
+          abort.signal.throwIfAborted()
+          await send(next.value)
+        }
+        abort.signal.throwIfAborted()
+        await abortable(page.evaluate(pid => (window as any).__vtc.close(pid), id), abort.signal)
+        const pending = this.pendingPlays.get(id)
+        if (pending) {
+          pending.streamClosed = true
+          this.finishPlay(id, pending)
+        }
+      } catch (error) {
+        if (this.failPlay(id, error)) this.requestBrowserStop(id)
       } finally {
-        await iterator.return?.(undefined).catch(() => undefined)
-        await page.evaluate(pid => (window as any).__vtc?.close(pid), id).catch(() => undefined)
+        releaseIterator()
       }
-    })().catch(error => this.evidence.event('tool', 'candidate_audio_stream_error', { id, error: error instanceof Error ? error.message : String(error) }))
+    })()
     return { started, finished }
   }
 
-  async stop(id?: string): Promise<void> {
-    if (id) this.stopped.add(id)
-    if (!this.page) return
-    await this.page.evaluate(pid => (window as any).__vtc?.stop(pid), id).catch(() => undefined)
+  stop(id?: string): void {
+    for (const [key, pending] of this.pendingPlays) {
+      if (id !== undefined && key !== id) continue
+      this.pendingPlays.delete(key)
+      pending.resolve({ stopped: true, epochMs: Date.now(), underruns: pending.browserEnd?.underruns ?? 0 })
+      pending.abort.abort(new Error('Candidate playback stopped'))
+      this.requestBrowserStop(key)
+    }
+  }
+
+  private requestBrowserStop(id: string): void {
+    if (!this.page || this.page.isClosed()) return
+    void this.page.evaluate(pid => (window as any).__vtc?.stop(pid), id)
+      .catch(error => this.evidence.event('tool', 'candidate_stop_error', { id, error: String(error) }))
   }
 
   async micState(): Promise<PlayResult['mic']> {

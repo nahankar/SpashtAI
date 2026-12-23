@@ -30,6 +30,7 @@ BOUNDARY_GRACE_SECONDS = 0.25  # audio captured before the click may still be in
 # silence, so an earlier segment's words end well before the next start; the margin absorbs clock error.
 COVERAGE_MARGIN_SECONDS = 0.4
 SEGMENT_TOLERANCE_SECONDS = 0.05  # interims and the final of one recognizer segment share its start
+WORD_END_TOLERANCE_SECONDS = 0.15  # two recognitions of the same audio place its last word end this close
 POLL_SECONDS = 0.05
 
 
@@ -62,7 +63,10 @@ class InterviewCapture:
         self.publish = publish
         self.index = state["nextTurnIndex"]
         self.pending = deque()
-        self.open_interims = []  # recognizer segments with an interim and no final yet (start time, or None)
+        self.open_interims = []  # recognizer segments with an interim and no final yet: [start, reached] or [None, None]
+        self.truncated = []  # (start, end, tolerance) of interim words a shorter final of the same segment left out
+        self.abandoned_interims = []  # (start, end, tolerance) of a replaced stream's unfinished partials
+        self.recovering = False  # a recognizer restart happened in this answer: later results come from a replacement
         self.pending_audio = False
         self.accepting = False
         self.attached = False
@@ -79,6 +83,7 @@ class InterviewCapture:
         self.transcript_since_speech = True
         self.voiced_at = None      # wall-clock start of the latest voiced audio
         self.voice_started = None  # wall-clock start of the current voice-activity run
+        self.voice_ended = None    # wall-clock end of the latest voice-activity run
         self.unresolved_voiced = 0.0  # seconds of voice activity that no transcript has covered yet
         self.covered_until = None  # wall-clock end of the latest audio a provider final covers
         self.answer_words = 0      # provider finals with words for the open answer in this connection
@@ -91,11 +96,17 @@ class InterviewCapture:
 
     @property
     def pending_interim(self) -> bool:
-        return bool(self.open_interims)
+        """Unresolved recognizer output blocks a save. Words a shorter final leaves out are an ordinary provider
+        revision on a stream that has run uninterrupted; on a replacement stream they may be replayed speech the
+        recovery has not yet recognised, so they are owed until a timed final reaches them."""
+        return bool(self.open_interims or self.abandoned_interims or (self.recovering and self.truncated))
 
     def _reset_speech(self) -> None:
-        self.unresolved_voiced, self.voice_started = 0.0, None
+        self.unresolved_voiced, self.voice_started, self.voice_ended = 0.0, None, None
         self.open_interims = []
+        self.truncated = []
+        self.abandoned_interims = []
+        self.recovering = False
         self.pending_audio = False
         self.speech_active = False
         self.transcript_since_speech = True
@@ -117,7 +128,12 @@ class InterviewCapture:
         if not is_final:
             if words:
                 self.last_activity = self._now()
-                self.open_interims.append(start if timed else None)
+                segment = next((s for s in self.open_interims if timed and s[0] is not None
+                                and abs(s[0] - start) <= SEGMENT_TOLERANCE_SECONDS), None)
+                if segment is not None:
+                    segment[1] = max(segment[1], reached)
+                else:
+                    self.open_interims.append([start, reached] if timed else [None, None])
                 if covers:
                     self.transcript_since_speech = True
                     self.unresolved_voiced = 0.0
@@ -125,7 +141,17 @@ class InterviewCapture:
         # A provider final (even an empty one) completes its recognizer segment and any earlier one; only one
         # with words becomes part of the answer. An interim of a later segment stays pending.
         self.last_activity = self.last_final_at = self._now()
-        self.open_interims = [s for s in self.open_interims if timed and s is not None and s > start + SEGMENT_TOLERANCE_SECONDS]
+        later = []
+        for segment in self.open_interims:
+            if timed and segment[0] is not None and segment[0] > start + SEGMENT_TOLERANCE_SECONDS:
+                later.append(segment)
+            elif timed and segment[1] is not None and segment[1] > reached + WORD_END_TOLERANCE_SECONDS:
+                self.truncated.append((reached, segment[1], WORD_END_TOLERANCE_SECONDS))
+        self.open_interims = later
+        # Words of a replaced stream (or left out by a shorter final) are resolved only by a final whose audio
+        # demonstrably reaches their end; overlapping their beginning, or arriving without timing, proves nothing.
+        self.abandoned_interims = [s for s in self.abandoned_interims if not self._reaches(timed, reached, s)]
+        self.truncated = [s for s in self.truncated if not self._reaches(timed, reached, s)]
         self.covered_until = max(self.covered_until or 0.0, reached if timed else time.time())
         if covers:
             self.transcript_since_speech = True
@@ -142,6 +168,26 @@ class InterviewCapture:
         self.pending.append(item)
         self._start_worker()
 
+    @staticmethod
+    def _reaches(timed: bool, reached: float | None, extent: tuple) -> bool:
+        return timed and reached >= extent[1] - extent[2]
+
+    def recognizer_restarted(self, at: float | None = None) -> None:
+        """A replaced recognizer stream never finalises its partials. The replacement recognises that audio again
+        from the replay, possibly segmented differently, so each partial (and any words a shorter final left out)
+        stays pending until timed finals reach its end, whichever segments they come in. A partial without
+        timing is bounded by the latest speech the stream heard, or the restart if speech is still going on."""
+        # Provider word times are compared with each other closely; a voice-activity bound only within its margin.
+        bound = self.voice_ended if self.voice_ended is not None and not self.speech_active else (
+            at if at is not None else time.time())
+        self.abandoned_interims += [(s, e, WORD_END_TOLERANCE_SECONDS) if e is not None else (s, bound, COVERAGE_MARGIN_SECONDS)
+                                    for s, e in self.open_interims]
+        self.abandoned_interims += self.truncated
+        self.open_interims, self.truncated = [], []
+        self.recovering = True
+        if self.abandoned_interims:
+            logger.info("interview_capture recognizer_restarted abandoned_partials=%d", len(self.abandoned_interims))
+
     def observe_speech_start(self, at: float | None = None) -> None:
         if self.accepting:
             self.pending_audio = True
@@ -155,8 +201,10 @@ class InterviewCapture:
         self.speech_active = False
         if self.accepting:
             self.last_activity = self._now()
+            ended = at if at is not None else time.time()
             if self.voice_started is not None and not self.transcript_since_speech:
-                self.unresolved_voiced += max(0.0, (at if at is not None else time.time()) - self.voice_started)
+                self.unresolved_voiced += max(0.0, ended - self.voice_started)
+            self.voice_ended = ended
         self.voice_started = None
 
     @property

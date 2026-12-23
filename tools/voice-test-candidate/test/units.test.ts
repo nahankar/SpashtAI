@@ -41,8 +41,8 @@ describe('candidate decisions', () => {
   it('treats an answer without text as waiting', () => {
     expect(parseDecision('{"action":"answer","text":""}').action).toBe('wait')
   })
-  it('falls back to plain text when the model ignores the format', () => {
-    expect(parseDecision('I would start with the login API.')).toMatchObject({ action: 'answer', text: 'I would start with the login API.' })
+  it('requires an envelope instead of guessing a decision from raw model text', () => {
+    expect(() => parseDecision('I would start with the login API.')).toThrow(/decision envelope/)
   })
   it('converts [pause] markers to the hesitation marker', () => {
     expect(cleanSpoken('Um [pause] yes')).toBe('Um ... yes')

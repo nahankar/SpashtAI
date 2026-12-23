@@ -246,6 +246,13 @@ class InterviewRecognizerRecoveryTests(unittest.IsolatedAsyncioTestCase):
     """
 
     async def test_a_silently_stalled_stream_mid_answer_is_recovered_once_and_never_spills_into_the_next_question(self):
+        await self.recover_mid_answer(blocked_teardown=False)
+
+    async def test_a_stream_whose_close_blocks_like_stream_has_completed_is_still_replaced(self):
+        # The AWS plugin after STREAM_HAS_COMPLETED: closing the stalled stream absorbs the first cancellation.
+        await self.recover_mid_answer(blocked_teardown=True)
+
+    async def recover_mid_answer(self, blocked_teardown):
         import functools, time
         from livekit import rtc
         from livekit.agents import stt
@@ -289,12 +296,19 @@ class InterviewRecognizerRecoveryTests(unittest.IsolatedAsyncioTestCase):
         def recognizer(_agent, frames, _settings):
             index = len(streams); received = []; streams.append(received)
             async def run():
-                async for frame in frames:
-                    received.append(frame)
-                    if len(received) == 1:
-                        text = "First part." if index == 0 else "Second part."
-                        yield stt.SpeechEvent(type=stt.SpeechEventType.FINAL_TRANSCRIPT, alternatives=[stt.SpeechData(language="en", text=text)])
-                    # The first stream then silently stops answering; the replacement stays healthy.
+                try:
+                    async for frame in frames:
+                        received.append(frame)
+                        if len(received) == 1:
+                            text = "First part." if index == 0 else "Second part."
+                            yield stt.SpeechEvent(type=stt.SpeechEventType.FINAL_TRANSCRIPT, alternatives=[stt.SpeechData(language="en", text=text)])
+                        # The first stream then silently stops answering; the replacement stays healthy.
+                finally:
+                    if blocked_teardown and index == 0:
+                        try:
+                            await asyncio.Event().wait()
+                        except asyncio.CancelledError:
+                            await asyncio.Event().wait()
             return run()
 
         async def microphone():

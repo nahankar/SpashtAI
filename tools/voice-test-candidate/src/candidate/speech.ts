@@ -41,6 +41,8 @@ export interface SpeechStream {
   chunks: AsyncIterable<Buffer>
   /** The complete reply (for evidence), once every chunk has been synthesized. */
   done: Promise<SynthesizedReply>
+  /** Synthesized chunks available so far, even if the stream fails or is abandoned. */
+  partial(): Pcm
 }
 
 /**
@@ -57,6 +59,7 @@ export function streamReply(tts: TextToSpeech, text: string, scenario: Scenario,
   let rejectDone!: (e: unknown) => void
   const done = new Promise<SynthesizedReply>((res, rej) => { resolveDone = res; rejectDone = rej })
   done.catch(() => undefined)
+  const partial = (): Pcm => ({ sampleRate: rate || 24_000, channels: 1, samples: concat(parts) })
   async function* generate(): AsyncGenerator<Buffer> {
     try {
       for (const item of plan) {
@@ -74,12 +77,14 @@ export function streamReply(tts: TextToSpeech, text: string, scenario: Scenario,
         parts.push(samples)
         yield encodeWav({ sampleRate: rate || 24_000, channels: 1, samples })
       }
-      const pcm: Pcm = { sampleRate: rate || 24_000, channels: 1, samples: concat(parts) }
+      const pcm = partial()
       resolveDone({ wav: encodeWav(pcm), pcm, pieces, insertedPausesMs: inserted, measuredPausesMs: internalPauses(pcm, { minPauseMs: 400 }) })
     } catch (error) {
       rejectDone(error)
       throw error
+    } finally {
+      rejectDone(signal?.reason ?? new Error('Speech synthesis stopped before the complete reply'))
     }
   }
-  return { chunks: generate(), done }
+  return { chunks: generate(), done, partial }
 }

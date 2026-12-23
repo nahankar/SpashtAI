@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { resolve } from 'node:path'
 import { parseArgs } from 'node:util'
-import { assertTargetAllowed, boundedNumber, classifyTarget, DEFAULT_TARGET, loadLocalEnv, providerConfig, type Experience, type RunConfig } from './config.js'
+import { assertTargetAllowed, boundedNumber, classifyTarget, DEFAULT_TARGET, expectedApiOrigin, loadLocalEnv, providerConfig, type Experience, type RunConfig } from './config.js'
 import { getScenario, SCENARIOS } from './candidate/scenarios.js'
 import { PROFILES } from './candidate/profiles.js'
 import { probe } from './providers/index.js'
@@ -37,7 +37,7 @@ run options
   --elevate-focus <id>                Elevate focus area (default clarity)
   --verify-timeout <seconds>          wait for recording/evaluation after the session (default 240)
   --run-timeout <minutes>             hard bound on the whole run incl. setup and verification (default derived)
-  --api-url <url>                     expected app API origin; app requests elsewhere block the run
+  --api-url <url>                     required for run unless VTC_API_URL is set; app requests elsewhere block
   --livekit-url <url>                 expected LiveKit (provenance: which local agent worker serves it)
   --app-source <dir>                  declared app checkout for remote/containerized stacks (recorded as declared)
   --close-unfinished                  end an unfinished Interview practice through the UI before starting
@@ -147,6 +147,8 @@ async function main(argv: string[]): Promise<number> {
   }
 
   if (command === 'run') {
+    const allowProduction = values['allow-production'] === true
+    const apiUrl = expectedApiOrigin(values['api-url'] ?? process.env.VTC_API_URL, targetKind, allowProduction)
     const scenarioId = values.scenario ?? (values.experience === 'elevate' ? 'elevate-learner' : 'confident-interview')
     const scenario = getScenario(scenarioId)
     const experience = (values.experience ?? scenario.experience) as Experience
@@ -155,7 +157,7 @@ async function main(argv: string[]): Promise<number> {
     const interviewMinutes = boundedNumber(values['interview-minutes'] ?? scenario.practiceMinutes ?? 5, 'interview-minutes', 1, 30)
     const maxMinutes = boundedNumber(values['max-minutes'] ?? (experience === 'interview' ? interviewMinutes + 5 : 12), 'max-minutes', 0.1, 30)
     const cfg: RunConfig = {
-      targetUrl: target, targetKind, apiUrl: values['api-url'] ?? process.env.VTC_API_URL, workspace: values.workspace ?? process.env.VTC_WORKSPACE, experience, scenario: scenario.id, profile: values.profile ?? scenario.defaultProfile, authFile,
+      targetUrl: target, targetKind, apiUrl, allowProduction, workspace: (values.workspace ?? process.env.VTC_WORKSPACE) || undefined, experience, scenario: scenario.id, profile: values.profile ?? scenario.defaultProfile, authFile,
       headed: Boolean(values.headed), muteSpeakers: !values.speakers, browserChannel: values['browser-channel'],
       maxDurationMs: maxMinutes * 60_000, maxTurns: boundedNumber(values['max-turns'] ?? (experience === 'interview' ? 14 : 10), 'max-turns', 1, 60), outputDir: output,
       trace: !values['no-trace'], traceFull: Boolean(values['trace-full']), video: Boolean(values.video), seed: Number(values.seed ?? 1), interviewMinutes,

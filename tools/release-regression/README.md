@@ -29,8 +29,19 @@ policy disabling or skip flag substitutes for this stage. Keep the tiny syntheti
 
 The fixed policy in `policy.mjs` requires gate self-tests; server build; web typecheck and build;
 the complete server test suite including isolated database tests; web tests; agent tests;
-voice-tool typecheck and tests; and **five real browser/audio scenarios in each of Personal and an
-organization workspace**: confident, manual, hesitant and silence Interview, plus Elevate learner.
+voice-tool typecheck and tests; and **ten real browser/audio cases** on two local stacks:
+
+| Stack profile | Workspace | Required scenarios |
+| --- | --- | --- |
+| `primary` (conversation flag enabled) | Personal | Confident, manual, hesitant and silence Interview; Elevate learner |
+| `primary` (conversation flag enabled) | Fictional organization | Confident, hesitant and silence Interview; Elevate learner |
+| `organizationManual` (conversation flag disabled) | Same fictional organization slug in the isolated second database | Manual Interview |
+
+The policy (version 3) fixes these assignments; there is no configuration for replacing or excluding cases.
+The runner completes the production-role check, then all three provider-free account preflights (including both
+Personal logins), before starting any voice case. It validates each case and its evidence before starting the next
+one, and repeats the production-role check after the last case. A blocked preflight, failure, missing report,
+inconclusive result, or invalid evidence stops the gate with no automatic retries.
 
 Voice scenarios must finish, save their data, appear in history, provide evaluation/analysis,
 and have recordings that actually play and contain the learner's spoken replies. The running web,
@@ -53,19 +64,19 @@ and the voice tool's browser and audio prerequisites described in its README.
 Copy `config.example.json` to a private location and set paths and credentials there. Do not commit it.
 Use isolated local PostgreSQL databases at the safety-checked URLs in the example; migrate all five
 databases before testing. These databases are disposable fixtures and must never contain production data.
-The voice application needs a **separate** disposable database, local LiveKit, and a web/API/agent stack
-started from this checkout after selecting the release commit. Do not use root development kill scripts
-when other worktrees are active. Provision fictional automatic and manual learners, a ready organization
-workspace, enabled products and question bank; authenticate through the normal login/picker UI.
-Use separate Personal and organization accounts: joining an organization restricts Personal access.
-The automatic learner must exercise automatic Interview and the manual learner manual controls.
-Organization manual/automatic mode is currently controlled by the global `interview_conversation` flag.
-The release fixture controller switches that flag between scenarios in an explicitly named isolated
-`spashtai_regression_*` local database with a workspace named `Release regression lab`, then restores it
-in `finally`. It cannot point at production. The candidate itself never changes flags; all five cases
-remain mandatory. Supply `voice.fixtureDatabaseUrl` using the fixture administrator, while the running
-application uses a separate restricted runtime role.
-Keep these accounts, cookies, provider credentials, logs and recordings private.
+Each voice stack needs its own disposable database, local recording storage, LiveKit/Redis/egress, ports,
+API, agent, web and original private authentication state, separate from the other stack and the test
+fixtures. Start both from this checkout after selecting the release commit, with their own private runtime
+configuration. Do not edit a shared env file, use root development kill scripts, or toggle any database flag
+during the run: the runner and the candidate never change flags. On `primary`, enable `interview_conversation`
+with the selected-user audience and grant it to the automatic Personal learner only. Organization Interview is
+automatic there. On `organizationManual`, disable `interview_conversation` while keeping Interview access
+enabled. The gate checks distinct local endpoints and private file references (distinct original regular files,
+mode 600, no symlinks), application-reported modes, and exact-commit web/API/agent provenance. The operator must
+separately verify database, storage, configuration and worker isolation; client evidence cannot certify those.
+Provision fictional learners and a ready organization workspace in each stack, enable products and publish
+questions, and authenticate through the normal login/picker UI. Keep accounts, cookies, provider credentials,
+logs and recordings private, and enable no agent fault or candidate recovery probe for this matrix.
 
 The signing key is an Ed25519 private key, mode 600, outside the repository. Protect access to the runner
 and signing key: a person who can use that key can attest a release. Production trusts only its public
@@ -100,9 +111,9 @@ migrating or restarting the application, and provision the public trust key. Thi
 leaving the currently running application intact. The next application deployment must carry its own pass.
 Older checkouts without this script must not be used to deploy.
 
-### Advancing the trusted server from policy version 1 to version 2
+### Advancing the trusted server from policy version 2 to version 3
 
-The old verifier correctly rejects a new policy digest. After the complete new-policy run passes, fetch
+The installed verifier correctly rejects a new policy digest (this policy version 3 replaces the single-stack matrix). After the complete new-policy run passes, fetch
 the exact tested main commit on EC2 without changing its checkout. Extract **only** its `verify.mjs`,
 `gate.mjs`, `policy.mjs` and `production-role.mjs` into a private temporary verification directory using
 `git show FULL_SHA:path`; never accept a key or verifier from the report itself. Run that exact-commit
@@ -118,3 +129,11 @@ trusted key, suppress a stage or reuse an earlier policy's report to perform thi
 `npm run regression:gate-tests` tests the gate without starting voice sessions or touching production.
 `npm run regression:verify -- --report <file> --key <public-key> --commit <full-sha> --root <checkout>`
 is a diagnostic; the deployment script always uses the fixed production trust-key path.
+
+### Provider-free development checks
+
+From the repository root, run `node --test tools/release-regression/test/*.test.mjs`.
+From `tools/voice-test-candidate`, run `npm run typecheck` and `npm test`. These use synthetic reports, ephemeral
+signing keys, local fixtures and stubbed providers; they neither start stacks nor certify real voice behavior.
+Never run `regression:test` or `voice:test` for a provider-free review, and never invoke `production-role.mjs`
+against the real host outside a release run. Use the common coordinator for shared execution.
