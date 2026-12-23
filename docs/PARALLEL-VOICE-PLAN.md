@@ -1,6 +1,6 @@
 # Parallel Personal/organization voice testing: implementation plan and experiment proposal (2026-12-23)
 
-**Status: proposal for owner approval.** Nothing here is enabled. No runner, policy, gate, stack or service
+**Status: proposal for owner approval, kept separate from the worker-guard merge.** Nothing here is enabled. No runner, policy, gate, stack or service
 was changed, no stack was stopped and no voice or paid provider session was started. It builds on
 [PARALLEL-VOICE-ASSESSMENT.md](PARALLEL-VOICE-ASSESSMENT.md). Parallel testing remains a priority:
 "deferred" means sequenced behind the prerequisites below, not abandoned.
@@ -11,7 +11,7 @@ was changed, no stack was stopped and no voice or paid provider session was star
 | --- | --- | --- |
 | Voice groups run in series | `run.mjs:88` `for (const context of ['personal','organization'])`, each stage awaited | Yes |
 | Org matrix mutates a **platform-wide** flag | `voice-matrix.mjs:28-35` updates `platformFeatureFlag` `interview_conversation` per scenario (`disabled` for manual-interview); `apps/server/src/interviews/practice/access.ts:59-60` reads that single `PlatformFeatureFlag` row for every user | Yes. **Correctness blocker for a shared database** |
-| Flag restore is skipped on a timeout kill | The restore is in `finally` (`voice-matrix.mjs:43-49`), but the file has no signal handler, and the runner's timeout sends `SIGTERM` to the process group (`run.mjs:42`). Node's default `SIGTERM` action exits without running `finally` | **New finding.** A timed-out org group leaves the lane's flag mutated; the next run then "restores" the mutated value |
+| Flag restore is skipped on a timeout or forced kill | The restore is in `finally` (`voice-matrix.mjs:43-48`), the file has no signal handler, and the runner's timeout sends `SIGTERM` then `SIGKILL` to the process group (`run.mjs:42-43`). Reproduced synthetically for both signals | **Separate correctness issue** in the sequential runner, recorded on branch `claude/voice-matrix-flag-restore-issue` (`docs/issues/VOICE-MATRIX-FLAG-RESTORE.md`). It must be fixed first |
 | One agent per stack with automatic dispatch | `apps/agent/main.py:2938-2946` `num_idle_processes=1`, `initialize_process_timeout=30`; automatic dispatch joins all new rooms | Yes |
 | Shared per-stack logs and recordings | `apiLog`/`agentLog`/`LOCAL_AUDIO_PATH` are per stack, not per group | Yes |
 | Host-wide speech-to-text and candidate model | STT container on 8011; Ollama `gemma4:12b` (8.1 GB, 100 % GPU, 32 K context) | Yes |
@@ -82,10 +82,10 @@ many queued releases rather than the latency of one.
    `target`, `api`, `livekit`, `apiLog`, `agentLog`, `fixtureDatabaseUrl` and recordings path. The runner
    refuses lanes that share a database URL, LiveKit URL, port, log file or recordings path. This removes
    the global-flag blocker by construction.
-2. **Signal-safe fixture restore.** In `voice-matrix.mjs`, handle `SIGTERM`/`SIGINT` by restoring the
-   original flag before exiting. Also have the runner check, after every org stage (pass or fail), that the
-   lane's flag equals its pre-run value, and record any mismatch as a blocking cleanup failure. This fixes a
-   bug that exists in sequential mode today, so it can ship first and independently.
+2. **Prerequisite: the flag-restore fix.** Implement the journal-and-reconcile fix from the separate issue
+   (`claude/voice-matrix-flag-restore-issue`). A signal handler alone is not enough, because `SIGKILL` and
+   crashes skip it. Each lane reconciles its own fixture database at start, and the runner blocks signing
+   while a restore is pending. It fixes the sequential runner today and ships first, on its own.
 3. **Parallel voice stage.** Start both `voice-matrix` processes, each detached in its own process group with
    its own 150-minute timeout, and await `Promise.allSettled`. On the first failure, send `SIGTERM` to the
    sibling's group (`SIGKILL` 10 s later), **await its exit and its flag restore**, record it as `cancelled`,
@@ -120,9 +120,10 @@ release is still one heavy job, one canonical process and one signature.
 
 ## 5. Bounded experiment (for approval; not launched)
 
-**Prerequisites (all required):**
+**Prerequisites (all required; none is met today):**
 
-- The step 4 changes merged to a development branch, with synthetic tests passing through the common queue.
+- The flag-restore fix merged, and the step 4 changes on a development branch, with synthetic tests passing
+  through the common queue.
 - A host meeting the readiness thresholds for 10 minutes before the start: swap at or below 50 %, swap rate
   at or below 1 MB/s, `memory_pressure` free at or above 35 %. On this Mac that means owner-confirmed
   retirement of idle stacks. Ollama stays loaded.
@@ -140,11 +141,11 @@ release is still one heavy job, one canonical process and one signature.
 | P3 | A second complete parallel run, to check stability | 10 | about 35–42 min |
 | P4 failure drill | Synthetic only: kill one lane's stub mid-run; verify cancellation, flag restore and that nothing is signed | 0 | minutes |
 
-**Expected provider cost:** at most 24 real scenarios, about 2.5 times one normal release. Per scenario that
+**Expected provider cost (UNVERIFIED estimate):** at most 24 real scenarios, about 2.5 times one normal release. Per scenario that
 is about 5 minutes of AWS Transcribe streaming, a few thousand characters of Polly and a small amount of Bedrock
 Nova Lite, which is roughly **$0.15–0.30 per scenario, under about $10 in total**. Ollama and STT are local.
-These are order-of-magnitude figures from list prices; confirm them against the account's billing before
-approval.
+These are unverified, order-of-magnitude figures from remembered list prices. They were not checked against
+current AWS pricing or this account's billing. Confirm them before approval.
 
 **Measurements (private evidence, compared to the sequential baselines):**
 
