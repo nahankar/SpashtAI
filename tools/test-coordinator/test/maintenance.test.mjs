@@ -252,3 +252,76 @@ test('owner install from an installed version writes the plist and refuses while
   assert.match(fs.readFileSync(path.join(f.plistDir, `${TEST_LABEL}.plist`), 'utf8'), new RegExp(`/versions/${commit}/cli\\.mjs`));
   assert.ok(!fs.existsSync(installed.maintenanceFile(f.home)), 'install is an explicit owner act that ends maintenance');
 });
+
+// ---------- races between maintenance and job claims ----------
+const coreUrl = pathToFileURL(path.join(source, 'tools/test-coordinator/core.mjs')).href;
+// A worker WITHOUT the maintenance hook, like the installed 42d4201 service: it honours holds only.
+const legacyClaim = home => execFileSync(process.execPath, ['--input-type=module', '-e',
+  `import { Coordinator } from ${JSON.stringify(coreUrl)}; const r = await new Coordinator(${JSON.stringify(home)}).workOnce({ probe: () => [], access: () => ({ ok: true }) }); console.log(JSON.stringify(r));`], { encoding: 'utf8' });
+
+test('service replacement reserves the queue, so even an older worker cannot start a job meanwhile', { skip: !mac }, async t => {
+  // No owner hold: only the command's own reservation protects the swap.
+  const f = fixture(t); const { id } = await f.submit('0');
+  const launchctl = fakeLaunchctl(true), seen = {};
+  const inner = launchctl;
+  const recording = (...args) => {
+    if (args[0] === 'bootout') {
+      seen.holds = JSON.parse(fs.readFileSync(path.join(f.home, 'state.json'), 'utf8')).holds.map(h => h.reason);
+      seen.claim = JSON.parse(legacyClaim(f.home));   // a separate worker process tries to claim during the swap
+    }
+    return inner(...args);
+  };
+  recording.calls = inner.calls; recording.mutating = inner.mutating;
+  await serviceCommand('disable', f.opts({ launchctl: recording, io: owner('disable'), reason: 'Swap during queued work' }));
+  assert.deepEqual(seen.holds, ['Owner service disable in progress']);
+  assert.equal(seen.claim.state, 'waiting'); assert.match(seen.claim.reason, /Operator hold/);
+  assert.equal((await f.job(id)).status, 'queued', 'the queued job is untouched and still queued');
+  assert.deepEqual((await f.coordinator.status()).holds, [], 'the reservation is released after success');
+});
+
+test('a job claimed during the owner confirmation refuses replacement, leaving nothing behind', { skip: !mac }, async t => {
+  const f = fixture(t); const { id } = await f.submit('0'); const launchctl = fakeLaunchctl(true);
+  // While the owner is typing, another worker claims the queued job.
+  const io = { isTTY: true, ask: async () => {
+    await f.coordinator.transaction(s => { Object.assign(s.jobs.find(j => j.id === id), { status: 'starting', worker: processIdentity(process.pid) }); });
+    return confirmationPhrase('disable'); } };
+  await assert.rejects(serviceCommand('disable', f.opts({ launchctl, io, reason: 'Race check' })), new RegExp(`job ${id} is starting started meanwhile`));
+  assert.deepEqual(launchctl.mutating(), []); assert.deepEqual((await f.coordinator.status()).holds, []);
+  assert.ok(!fs.existsSync(maintenanceFile(f.home)));
+});
+
+test('a launchd failure part-way keeps the safety hold (fail closed) and says how to release it', { skip: !mac }, async t => {
+  const f = fixture(t); const launchctl = fakeLaunchctl(true);
+  const failing = (...args) => { if (args[0] === 'bootout') { launchctl.calls.push(args); throw Error('Boot-out failed: 5: Input/output error'); } return launchctl(...args); };
+  await assert.rejects(serviceCommand('disable', f.opts({ launchctl: failing, io: owner('disable'), reason: 'Failure drill' })), /safety hold .* stays .*release-hold --id/);
+  const holds = (await f.coordinator.status()).holds;
+  assert.equal(holds.length, 1); assert.equal(holds[0].reason, 'Owner service disable in progress');
+  assert.ok(recentEvents(f.home, 10).some(e => e.event === 'maintenance-failed' && e.action === 'disable'));
+});
+
+test('drain refuses when the running service worker is an older version that would ignore it', { skip: !mac }, async t => {
+  const f = fixture(t); fs.mkdirSync(path.join(f.home, 'workers'), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(f.home, 'workers', `${process.pid}.json`), JSON.stringify({ ...processIdentity(process.pid), mode: 'service',
+    version: '42d420152d4a14e72db5fe7619514a5fb5c7bed9', node: process.version, startedAt: new Date().toISOString(), heartbeatAt: new Date().toISOString(), activity: { state: 'waiting' } }));
+  const io = owner('drain');
+  await assert.rejects(serviceCommand('drain', f.opts({ io, reason: 'Upgrade window' })), /version 42d420152d4a, which does not honour drain records\. Use hold/);
+  assert.equal(io.asked, 0); assert.ok(!fs.existsSync(maintenanceFile(f.home)));
+});
+
+test('the claim re-checks maintenance under the state lock, after its preflight', async t => {
+  const f = fixture(t); const { id } = await f.submit('0');
+  let calls = 0;
+  const r = await f.coordinator.workOnce({ probe: () => [], access: () => ({ ok: true }), mayClaim: () => (++calls >= 2 ? 'Owner maintenance (draining)' : null) });
+  assert.equal(calls, 2, 'checked in the pick and again in the claim transaction');
+  assert.deepEqual([r.state, r.reason], ['waiting', 'Owner maintenance (draining)']);
+  assert.equal((await f.job(id)).status, 'queued');
+});
+
+test('an alternative label is refused for the shared home even through a symlinked path', async t => {
+  const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'coordinator-service-test-alias-')));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const shared = path.join(temp, '.spashtai-testing'); fs.mkdirSync(shared); fs.symlinkSync(shared, path.join(temp, 'alias'));
+  const old = process.env.HOME; process.env.HOME = temp;
+  try { await assert.rejects(serviceCommand('status', { home: path.join(temp, 'alias'), label: TEST_LABEL }), /synthetic self-test homes/); }
+  finally { process.env.HOME = old; }
+});

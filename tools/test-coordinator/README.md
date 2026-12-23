@@ -99,8 +99,10 @@ The supervised worker is a per-user LaunchAgent, `com.spashtai.test-worker`. It 
 `~/.spashtai-testing/versions/COMMIT/cli.mjs work --service`. It always runs an immutable installed version, never
 a mutable checkout.
 
-- **Stops wait for the running test.** `ExitTimeOut` is 6 hours: launchd waits that long between `SIGTERM`
-  and `SIGKILL`, and the worker defers `SIGTERM` until its test finishes. An idle worker exits at once.
+- **Stop grace period.** `ExitTimeOut` is 6 hours: when launchd stops the job it waits up to that long between
+  `SIGTERM` and `SIGKILL`, and the worker defers `SIGTERM` until its test finishes. This is a grace period, not
+  a guarantee (see Limitations). An idle worker exits at once. `launchctl bootout` itself returns immediately;
+  launchd finishes the stop in the background.
 - **Startup and restart.** It starts at login and on installation. launchd restarts it only after an
   *abnormal* exit (`KeepAlive.SuccessfulExit=false`), at most every 30 s.
 - **Restart-loop guard.** Five starts within 10 minutes write `service/stopped.json`. The worker then exits 0,
@@ -148,8 +150,9 @@ granted, the worker reports the job as waiting with the access reason, and the j
    `brew upgrade node`, confirm access again with `service status`.
 
 Upgrade: run `install.mjs` (this changes the launcher only and never touches the running worker). To move the
-running service to the new version, the owner drains it, waits until no test is active, then runs
-`service install --reason "..."`. It refuses while any test or unmanaged voice/release process is active.
+running service to the new version, the owner adds a hold, waits until `service doctor` shows no active test,
+runs `service install --reason "..."`, then releases the hold. Use a hold, not `drain`, when the running worker
+is an older version: older workers ignore drain records, and `drain` refuses in that case.
 
 ### Status and diagnostics
 
@@ -192,10 +195,10 @@ Inventory of supported commands that can interrupt, replace or reverse the worke
 
 | Command | Effect | Refuses while a test is active |
 | --- | --- | --- |
-| `service drain` | Records maintenance `draining`. The running job finishes normally; no new job starts. | No (it is the safe first step) |
-| `service disable` | Records maintenance `disabled`, then `launchctl bootout` + `disable`. | Yes |
+| `service drain` | Records maintenance `draining` under the state lock. The running job finishes normally; this version's service worker claims nothing new. Refuses if the running service worker is a different version. | No (it is the safe first step) |
+| `service disable` | Reserves the queue, records maintenance `disabled`, then `launchctl bootout` + `disable`. | Yes |
 | `service uninstall` | As disable, and removes the plist. | Yes |
-| `service install` | Writes a new plist; replaces a loaded worker (bootout, bootstrap). Ends maintenance. | Yes |
+| `service install` | Reserves the queue, writes a new plist, replaces a loaded worker (bootout, bootstrap). Ends any maintenance record (drain or disable). | Yes |
 | `service resume` | Clears maintenance; re-bootstraps an installed, unloaded agent. | No (starts nothing early: queue rules apply) |
 | `service reset` | Clears the restart-loop guard; kickstarts a loaded agent with no process. | No |
 
@@ -211,14 +214,25 @@ Safe maintenance flow (owner):
 
 ```sh
 S="$HOME/.spashtai-testing/spasht-test.mjs"
-node "$S" service drain --reason "Upgrade coordinator"      # current job finishes, nothing new starts
+node "$S" hold --reason "Owner worker maintenance"          # every worker version stops claiming; note the hold id
 node "$S" service doctor                                     # wait until no active job or unmanaged run
 node "$S" service disable --reason "Upgrade coordinator"   # or: service install --reason ... for a version move
-node "$S" service resume --reason "Upgrade done"            # after disable; install ends maintenance itself
+node "$S" service resume --reason "Upgrade done"            # after disable only; install ends maintenance itself
+node "$S" release-hold --id HOLD_ID                          # new jobs may start again
 ```
 
-`disable`, `uninstall` and `install` check for active jobs and unmanaged voice/release processes before
-asking and again after the confirmation. They never touch jobs, holds, evidence or test processes.
+`service drain` is an alternative to the hold when the running service worker is this version: it stops only
+that worker's claims and leaves terminal workers free for their owners' jobs.
+
+**No race with job starts.** `disable`, `uninstall` and `install` check for active jobs and unmanaged
+voice/release processes before asking, then, after the confirmation, reserve the queue in one state-lock
+transaction: they confirm that no job is starting or running and add a temporary hold (`Owner service ACTION
+in progress`). Every worker version checks holds inside its own claim transaction, so nothing can start
+between that check and the launchd operation. The unmanaged-process check is repeated with the queue
+reserved. The hold is released when the operation succeeds. If launchd fails part-way, the hold is **kept**
+(fail closed) and the error names it, so the owner inspects `service doctor` and releases it. A drain is
+recorded under the same lock, and this version's service worker re-checks it inside its claim transaction.
+These commands never touch jobs, owner holds, evidence or test processes.
 
 **Private audit log.** `~/.spashtai-testing/service/events.jsonl` (mode 600) records each approved maintenance
 action with its reason, each refused attempt, worker starts and stops (signal, whether maintenance approved
@@ -243,10 +257,17 @@ raw errors. The maintenance record itself is `service/maintenance.json`.
 
 These are guards against accidental disruption by cooperating agents and scripts, not a security boundary.
 Any software running as the same macOS user can still run `launchctl bootout`/`disable`, send `SIGKILL`
-(which cannot be deferred), edit the plist or the state files, or fake an interactive terminal. With the
-6-hour `ExitTimeOut`, a direct `bootout` during a test waits for that test before the worker exits; a
-`SIGKILL`, a forced logout or a shutdown does not, and the job is then closed as blocked when the service
-next runs and its processes have gone. Versions installed before these guards use launchd's short default. Audit records exist only for actions that go
+(which cannot be deferred), edit the plist or the state files, or fake an interactive terminal. Older
+installed versions under `~/.spashtai-testing/versions/` stay executable, and an older checkout's installer can
+repin the launcher to an unguarded version; the guards apply only through the current launcher.
+
+The 6-hour `ExitTimeOut` is a grace period, not a guarantee. A direct `bootout` during a test normally lets
+that test finish before the worker exits, but `SIGKILL`, `launchctl kill 9`, a forced logout, a shutdown or
+restart, a crash, or a test running past the grace period still ends the worker. A test child is started
+detached in its own process session, so it keeps running when the worker dies (checked with a synthetic
+launchd agent). It keeps writing its evidence, but the coordinator then closes the job as **blocked** once
+its processes have gone, and never infers a pass: resubmit for a fresh complete run. Versions installed
+before these guards use launchd's short default timeout. Audit records exist only for actions that go
 through the coordinator; direct `launchctl` use is visible only as an unexpected unload. Recovery after a
 crash or reboot: check `status`; the service closes an interrupted job as blocked; resubmit for a fresh
 complete run. Use `recover --job` only for a job with no recorded child, after inspecting its process tree.

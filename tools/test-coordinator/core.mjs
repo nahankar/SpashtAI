@@ -281,7 +281,9 @@ export class Coordinator {
       j.status = 'blocked'; j.reason = 'Worker interrupted; evidence preserved, no pass inferred'; j.finishedAt = new Date().toISOString(); return { recovered: id };
     });
   }
-  async workOnce({ probe = unmanagedRuns, autoRecover = false, processes = processTable, access = accessPreflight, onClaim } = {}) {
+  async workOnce({ probe = unmanagedRuns, autoRecover = false, processes = processTable, access = accessPreflight, onClaim, mayClaim } = {}) {
+    // mayClaim (optional) returns a waiting reason or null. It runs inside both claim transactions, under the state
+    // lock, so a maintenance record written under the same lock can never race a claim.
     // Fail closed if process inspection is unavailable. A hold is still needed for legacy multi-command gaps.
     const observed = probe();
     if (observed.length) return { state: 'waiting', reason: 'Existing unmanaged voice/release processes', processes: observed };
@@ -302,6 +304,7 @@ export class Coordinator {
       }
       const done = extra => ({ ...extra, ...(recovered.length ? { recovered } : {}) });
       if (state.holds.length) return done({ waiting: 'Operator hold for existing runs' });
+      const paused = mayClaim?.(); if (paused) return done({ waiting: paused });
       const owner = state.jobs.find(j => ['starting', 'running'].includes(j.status));
       if (owner) {
         const reason = orphans[owner.id] === 'child-running' ? `Active job ${owner.id} lost its worker; waiting for its remaining processes to exit, then it will be marked blocked`
@@ -322,6 +325,7 @@ export class Coordinator {
     if (!reachable.ok) return { state: 'waiting', reason: reachable.reason, job: pick.candidate.id, ...recovered };
     const job = await this.transaction(state => {
       if (state.holds.length) return { waiting: 'Operator hold for existing runs' };
+      const paused = mayClaim?.(); if (paused) return { waiting: paused };
       if (state.jobs.some(j => ['starting', 'running'].includes(j.status))) return { waiting: 'Another coordinated job owns the heavy-test slot' };
       const j = state.jobs.find(j => j.status === 'queued');
       if (!j || j.id !== pick.candidate.id) return { waiting: 'Queue changed during preflight; retrying' };

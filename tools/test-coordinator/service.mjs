@@ -10,9 +10,10 @@ import { Coordinator, WorkerPresence, defaultHome, unmanagedRuns, workerRecords,
 
 export const LABEL = 'com.spashtai.test-worker';
 export const CRASH_WINDOW_MS = 10 * 60_000, CRASH_LIMIT = 5;
-// launchd waits this long between SIGTERM and SIGKILL. The worker defers a SIGTERM until its running test
-// finishes, so even a direct `launchctl bootout` during a test drains instead of killing the worker (the
-// longest release is two 150-minute voice groups plus builds). An idle worker still exits immediately.
+// Grace period, not a guarantee: when launchd stops the job (bootout, unload) it waits up to this long between
+// SIGTERM and SIGKILL. The worker defers SIGTERM until its running test finishes, so an accidental bootout
+// during a test usually lets it finish. SIGKILL, `launchctl kill 9`, a forced logout or shutdown, and a test
+// longer than the grace period are not covered. An idle worker still exits immediately.
 export const EXIT_TIMEOUT_SECONDS = 6 * 3600;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const readJson = (file, fallback) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; } };
@@ -50,6 +51,7 @@ export function crashGuard(home, now = Date.now()) {
 // ---------- maintenance records and private audit log ----------
 // maintenance.json is written only by owner-approved commands. A worker never reverses it by itself.
 export const maintenanceFile = home => path.join(serviceDir(home), 'maintenance.json');
+const maintenanceReason = home => { const m = readMaintenance(home); return m ? `Owner maintenance (${m.state}) since ${m.at}: ${m.reason}. No new job is started until the owner runs service resume` : null; };
 export function readMaintenance(home) {
   const m = readJson(maintenanceFile(home), null);
   return m && ['draining', 'disabled'].includes(m.state) ? { state: m.state, reason: String(m.reason || '').slice(0, 120), at: m.at, action: m.action } : null;
@@ -101,7 +103,7 @@ export async function runWorker({ home = defaultHome(), mode = 'service', probe 
     }
   }
   const presence = new WorkerPresence(home, mode).start();
-  let current = null, failures = 0, previous, stopSignal = null;
+  let current = null, inWork = false, failures = 0, previous, stopSignal = null;
   const finish = signal => {
     const maintenance = mode === 'service' ? readMaintenance(home) : null;
     const approved = mode !== 'service' || !!maintenance;
@@ -110,8 +112,10 @@ export async function runWorker({ home = defaultHome(), mode = 'service', probe 
     presence.stop(); process.exit(approved ? 0 : 1);
   };
   const onSignal = signal => {
-    if (mode === 'service' && current) {
-      if (!stopSignal) { log('termination-deferred', { signal, job: current }); recordEvent(home, 'termination-deferred', { signal, job: current }); }
+    // Deferred for the whole workOnce call, not only after onClaim: a signal between the claim transaction and
+    // onClaim would otherwise leave a claimed job with no worker and no child.
+    if (mode === 'service' && (current || inWork)) {
+      if (!stopSignal) { log('termination-deferred', { signal, job: current || undefined }); recordEvent(home, 'termination-deferred', { signal, job: current || undefined }); }
       stopSignal = signal; return;
     }
     finish(signal);
@@ -121,13 +125,16 @@ export async function runWorker({ home = defaultHome(), mode = 'service', probe 
   if (mode === 'service') recordEvent(home, 'worker-started');
   for (;;) {
     let result;
-    const maintenance = mode === 'service' ? readMaintenance(home) : null;
+    const maintenance = mode === 'service' ? maintenanceReason(home) : null;
     if (maintenance) {
-      result = { state: 'waiting', reason: `Owner maintenance (${maintenance.state}) since ${maintenance.at}: ${maintenance.reason}. No new job is started until the owner runs service resume` };
+      result = { state: 'waiting', reason: maintenance };
     } else {
       try {
-        presence.update({ state: 'polling' });
+        presence.update({ state: 'polling' }); inWork = true;
+        // The maintenance check is repeated inside the claim transaction (under the state lock), so a drain or
+        // a service replacement recorded meanwhile can never race this worker into starting a job.
         result = await coordinator.workOnce({ probe, autoRecover: true, ...workOptions,
+          ...(mode === 'service' ? { mayClaim: () => maintenanceReason(home) } : {}),
           onClaim: job => { current = job; presence.update({ state: 'running', job }); } });
         failures = 0;
       } catch (error) {
@@ -136,7 +143,7 @@ export async function runWorker({ home = defaultHome(), mode = 'service', probe 
         result = { state: 'waiting', error: true, reason: /locked|inspection|Process/i.test(error.message) ? error.message.slice(0, 200) : 'Worker iteration failed; it will retry without running any job twice' };
       }
     }
-    current = null;
+    current = null; inWork = false;
     if (stopSignal) finish(stopSignal);
     presence.update({ state: result.state, ...(result.reason ? { reason: result.reason } : {}), ...(result.id || result.job ? { job: result.id || result.job } : {}) });
     const summary = JSON.stringify({ state: result.state, reason: result.reason, job: result.id || result.job, recovered: result.recovered });
@@ -284,7 +291,8 @@ export async function serviceCommand(action, { home = defaultHome(), label = LAB
   home = path.resolve(home);
   if (!/^com\.spashtai\.test-worker(?:\.[a-z0-9-]+)?$/.test(label)) throw Error('Service labels must be com.spashtai.test-worker[.suffix]');
   // Prevent competing installations: alternative labels are for isolated synthetic self-tests only.
-  if (label !== LABEL && home === path.resolve(defaultHome())) throw Error('Alternative service labels are only for synthetic self-test homes; reuse the shared worker');
+  const canonical = p => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+  if (label !== LABEL && canonical(home) === canonical(defaultHome())) throw Error('Alternative service labels are only for synthetic self-test homes; reuse the shared worker');
   const coordinator = new Coordinator(home);
   if (action === 'plist') return { plist: plist({ label, node: node || defaultNode(), cli: installedCli(home), home }) };
   if (action === 'status' || action === 'doctor') {
@@ -301,45 +309,35 @@ export async function serviceCommand(action, { home = defaultHome(), label = LAB
     if (!path.isAbsolute(nodePath) || !fs.existsSync(nodePath)) throw Error('Use an absolute existing Node path for --node');
     if (dryRun) return { dryRun: true, plistPath: plistPath(label, plistDir), plist: plist({ label, node: nodePath, cli, home }) };
   }
-  const activity = async () => {
-    const s = await coordinator.status();
-    const active = s.jobs.find(j => ['starting', 'running'].includes(j.status));
-    let legacy; try { legacy = probe(); } catch { return 'process inspection is unavailable'; }
-    if (active) return `job ${active.id} is ${active.status}`;
-    if (legacy.length) return `unmanaged or other workers' voice/release processes are running (${legacy.map(p => p.pid).join(', ')})`;
-    return null;
-  };
+  const legacyRuns = () => { let legacy; try { legacy = probe(); } catch { return 'process inspection is unavailable'; }
+    return legacy.length ? `unmanaged or other workers' voice/release processes are running (${legacy.map(p => p.pid).join(', ')})` : null; };
+  const activeIn = s => { const j = s.jobs.find(j => ['starting', 'running'].includes(j.status)); return j ? `job ${j.id} is ${j.status}` : null; };
+  const activity = async () => activeIn(await coordinator.status()) || legacyRuns();
   const refuse = (why, detail) => { recordEvent(home, 'maintenance-refused', { action, refusal: detail, label }); return Error(why); };
   // Refuse before asking, so nobody is prompted to approve something that cannot safely happen.
   if (INTERRUPTING.has(action)) {
     const busy = await activity();
-    if (busy) throw refuse(`Refusing service ${action}: ${busy}. Stopping or replacing the worker now could cut a test short. Ask the owner to run service drain, wait for the queue to settle, then retry`, busy);
+    if (busy) throw refuse(`Refusing service ${action}: ${busy}. Stopping or replacing the worker now could cut a test short. Wait until service doctor shows no active job (a hold stops new starts), then retry`, busy);
+  }
+  if (action === 'drain') {
+    // Only a worker of this version honours a drain record; an older running worker would silently ignore it.
+    const live = workerRecords(home).find(w => w.mode === 'service' && w.health !== 'dead');
+    if (live && live.version !== coordinatorVersion()) throw refuse(`Refusing service drain: the running service worker (pid ${live.pid}) is version ${String(live.version).slice(0, 12)}, which does not honour drain records. Use hold --reason "..." to stop new starts instead`, 'running worker predates drain');
   }
   let approvedReason;
   try { approvedReason = await ownerApproval(action, reason, io); }
   catch (error) { recordEvent(home, 'maintenance-refused', { action, refusal: /required/.test(error.message) ? 'no owner approval (non-interactive)' : error.message.slice(0, 120), label }); throw error; }
-  if (INTERRUPTING.has(action)) {
-    const busy = await activity();   // recheck after the (possibly slow) human confirmation
-    if (busy) throw refuse(`Refusing service ${action}: ${busy} started meanwhile; nothing was changed`, busy);
-  }
   const at = new Date().toISOString(), file = plistPath(label, plistDir);
   const setMaintenance = state => writePrivate(maintenanceFile(home), { state, reason: approvedReason, at, action, approval: 'owner-terminal' });
   const audit = outcome => recordEvent(home, 'maintenance', { action, reason: approvedReason, approval: 'owner-terminal', outcome, label });
   if (action === 'drain') {
-    // Not interrupting: the current job finishes; no new job starts until resume.
-    setMaintenance('draining'); audit('draining: current job continues, no new starts');
-    return { draining: true, note: 'The running job (if any) finishes normally. No new job starts until service resume. Disable only after status shows no active job.' };
-  }
-  if (action === 'disable' || action === 'uninstall') {
-    setMaintenance('disabled');   // written first, so the worker's SIGTERM exit is recorded as approved maintenance
-    if (launchdState(label, launchctl).loaded) launchctl('bootout', `${domain()}/${label}`);
-    try { launchctl('disable', `${domain()}/${label}`); } catch {}
-    if (action === 'uninstall' && fs.existsSync(file)) fs.rmSync(file);
-    audit(action === 'uninstall' ? 'uninstalled' : 'disabled');
-    return { [action === 'uninstall' ? 'uninstalled' : 'disabled']: true, label, note: 'Owner maintenance recorded. No job, test process, hold or evidence was changed. Resume with service resume (owner).' };
+    // Written under the state lock, so it is ordered against every claim; the current job finishes normally.
+    const busy = await coordinator.transaction(s => { setMaintenance('draining'); return activeIn(s); });
+    audit('draining: current job continues, no new starts');
+    return { draining: true, activeJob: busy || null, note: 'The running job (if any) finishes normally. No new job starts until service resume. Check service doctor before disabling or reinstalling.' };
   }
   if (action === 'resume') {
-    fs.rmSync(maintenanceFile(home), { force: true });
+    await coordinator.transaction(() => { fs.rmSync(maintenanceFile(home), { force: true }); });
     let loaded = launchdState(label, launchctl).loaded;
     if (!loaded && fs.existsSync(file)) { launchctl('enable', `${domain()}/${label}`); launchctl('bootstrap', domain(), file); loaded = true; }
     audit(loaded ? 'resumed' : 'maintenance cleared; service not installed');
@@ -353,6 +351,39 @@ export async function serviceCommand(action, { home = defaultHome(), label = LAB
     audit(started ? 'restart-loop guard cleared and started' : 'restart-loop guard cleared');
     return { reset: true, started, note: 'Restart-loop guard cleared. No job was retried or changed' };
   }
+  // install, disable, uninstall: reserve the queue atomically. In one state-lock transaction, confirm that no job
+  // is starting or running and add a temporary hold. Every worker version honours holds inside its claim
+  // transaction, so no job can be claimed between this check and the launchd operation (no race with an old worker).
+  const reserved = await coordinator.transaction(s => {
+    const busy = activeIn(s); if (busy) return { busy };
+    const hold = { id: randomUUID(), reason: `Owner service ${action} in progress`, createdAt: new Date().toISOString() };
+    s.holds.push(hold); return { hold: hold.id };
+  });
+  if (reserved.busy) throw refuse(`Refusing service ${action}: ${reserved.busy} started meanwhile; nothing was changed`, reserved.busy);
+  const releaseReservation = () => coordinator.releaseHold(reserved.hold).catch(() => {});
+  const legacy = legacyRuns();   // re-checked with the queue reserved
+  if (legacy) { await releaseReservation(); throw refuse(`Refusing service ${action}: ${legacy}; nothing was changed`, legacy); }
+  const previousMaintenance = readJson(maintenanceFile(home), null);
+  try {
+    if (action === 'disable' || action === 'uninstall') {
+      setMaintenance('disabled');   // written first, so the worker's SIGTERM exit is recorded as approved maintenance
+      if (launchdState(label, launchctl).loaded) launchctl('bootout', `${domain()}/${label}`);
+      try { launchctl('disable', `${domain()}/${label}`); } catch {}
+      if (action === 'uninstall' && fs.existsSync(file)) fs.rmSync(file);
+      audit(action === 'uninstall' ? 'uninstalled' : 'disabled');
+      await releaseReservation();
+      return { [action === 'uninstall' ? 'uninstalled' : 'disabled']: true, label, note: 'Owner maintenance recorded. No job, test process, owner hold or evidence was changed. Resume with service resume (owner).' };
+    }
+    const installed = await installService();
+    await releaseReservation();
+    return installed;
+  } catch (error) {
+    // Fail closed: keep the reservation hold so nothing starts in an unknown service state.
+    recordEvent(home, 'maintenance-failed', { action, reason: approvedReason, approval: 'owner-terminal', outcome: 'safety hold kept', label });
+    if (action === 'install' && previousMaintenance && !fs.existsSync(maintenanceFile(home))) writePrivate(maintenanceFile(home), previousMaintenance);
+    throw Error(`service ${action} failed part-way (${String(error.message).split('\n')[0].slice(0, 160)}). The safety hold ${reserved.hold} stays so no job starts; check service doctor, fix launchd, then release-hold --id ${reserved.hold}`);
+  }
+  async function installService() {
   // install (first install, reinstall or version move): only when idle; clears maintenance as an explicit owner act.
   fs.mkdirSync(path.join(home, 'service'), { recursive: true, mode: 0o700 });
   const logFile = path.join(home, 'service', 'worker.log');
@@ -370,4 +401,5 @@ export async function serviceCommand(action, { home = defaultHome(), label = LAB
   audit(`installed ${cli.split('/versions/')[1]?.slice(0, 12) || 'version'}`);
   return { installed: true, label, plist: file, cli, node: nodePath, log: logFile,
     note: 'Service started. This is worker availability only; holds, unmanaged-run checks and queue order still apply, and no test has passed.' };
+}
 }

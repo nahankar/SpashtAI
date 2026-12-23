@@ -15,8 +15,9 @@ merges cleanly into current `origin/main` (6e76f00).
 **Follow-up: maintenance guards** (branch `claude/worker-maintenance-guards`). The worker was disabled twice
 outside supported tooling on 2026-12-23. Disruptive `service` commands now need owner approval in an
 interactive Terminal plus a reason, refuse while any test is active, and are recorded in a private audit log;
-`service drain`/`resume` and the read-only `service doctor` were added; a stray `SIGTERM` is deferred until the
-running test finishes. See "Owner maintenance" and "Crash versus maintenance" in
+`service drain`/`resume` and the read-only `service doctor` were added; replacement reserves the queue with a
+temporary hold so no worker version can start a job meanwhile; a stray `SIGTERM` is deferred until the running
+test finishes (within a 6-hour launchd grace period, not a guarantee). See "Owner maintenance" and "Crash versus maintenance" in
 `tools/test-coordinator/README.md`.
 
 The parallel-voice assessment is in [PARALLEL-VOICE-ASSESSMENT.md](PARALLEL-VOICE-ASSESSMENT.md). Verdict:
@@ -130,7 +131,8 @@ the signed exact-commit/tree attestation or `infra/ec2/deploy.sh`.
 ## Known limitations
 
 - **Stops are classified.** With the maintenance guards, a `SIGTERM` is deferred until the running test
-  finishes. It exits 0 only under an owner maintenance record; otherwise 1, so launchd restarts a still-loaded
+  finishes, within launchd's 6-hour `ExitTimeOut` grace period (a grace period, not a guarantee against
+  `SIGKILL`, logout, shutdown or a crash). It exits 0 only under an owner maintenance record; otherwise 1, so launchd restarts a still-loaded
   agent. A direct `launchctl bootout`/`disable` unloads it: nothing reloads it automatically, and status shows
   `SERVICE UNLOADED-UNEXPECTEDLY`. Only the owner runs `service resume`.
 - **The "unmanaged" wait reason is broader than its name.** The worker's process probe also matches a
