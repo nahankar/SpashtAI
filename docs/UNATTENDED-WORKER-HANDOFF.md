@@ -1,0 +1,102 @@
+# Handoff: unattended shared test worker (2026-12-23)
+
+**Branch:** `claude/unattended-test-worker`, based on `a073913`, the coordinator base already on `main`. It
+merges cleanly into current `origin/main` (6e76f00).
+
+**Commits:**
+
+| Commit | Content |
+| --- | --- |
+| `dff7355` | Supervised worker, diagnostics, tests and docs |
+| `cd3d1db` | Worker log kept owner-only |
+| `42d4201` | First parallel-voice assessment |
+| This documentation commit | Final assessment and this handoff |
+
+The parallel-voice assessment is in [PARALLEL-VOICE-ASSESSMENT.md](PARALLEL-VOICE-ASSESSMENT.md). Verdict:
+**unsafe on current resources; plausibly safe after the specified changes and one approved experiment.**
+Concurrency is not enabled.
+
+## Problem fixed
+
+- Before this change, a worker existed only while an agent terminal ran `work`.
+- One-shot `work` exits after a single job.
+- `work --watch` died on its first transient error, such as the 3-second lock wait.
+- A dead worker left its detached test holding the single heavy slot until someone ran a manual `recover`.
+- Status could not tell "no worker" apart from "waiting".
+
+## What changed
+
+| File | Change |
+| --- | --- |
+| `tools/test-coordinator/core.mjs` | Process-table orphan classification. Automatic **blocked** closure only after worker, child and the child's process group are gone, failing closed without `ps`; a running job with no recorded child is manual-only. Runtime-mismatch wait that never skips the head job. Out-of-process access preflight, so a macOS privacy prompt leaves the job queued instead of hanging. Worker heartbeats. Status `workers`, `diagnostics` and `note`; Markdown "Worker availability (not test results)". |
+| `tools/test-coordinator/service.mjs` (new) | Continuous worker loop with backoff, single service instance and restart-loop guard (5 starts in 10 min writes `stopped.json` and exits 0). launchd plist pinned to an immutable installed version: `KeepAlive.SuccessfulExit=false`, `ThrottleInterval` 30, `HOME`/`PATH` only, owner-only log. `service install/status/disable/uninstall/reset/plist`. |
+| `tools/test-coordinator/cli.mjs` | `work --service`, resilient `work --watch`, `service …` |
+| `tools/test-coordinator/install.mjs` | Copies `service.mjs`. Only a first install adds a startup hold; upgrades never add or release holds. |
+| `tools/test-coordinator/test/service.test.mjs`, `test/worker-harness.mjs` (new) | 12 synthetic process-level tests (harness is test-only, refuses non-synthetic homes) |
+| `tools/test-coordinator/test/core.test.mjs`, `tools/release-regression/test/coordinator.test.mjs` | Installer fixture update; gate-tests bridge |
+| `tools/test-coordinator/README.md`, `AGENTS.md` | Install, status, disable, recovery and the privacy-grant procedure |
+
+Unchanged:
+
+- one heavy job at a time;
+- holds, unmanaged-run detection, queue order, request identity and exact-commit/tree checks;
+- the captured submitter environment for every job;
+- canonical signature verification;
+- the release runner, policy and `infra/ec2/deploy.sh`.
+
+## Activation status (runtime state, outside the repository)
+
+- **Coordinator version `42d4201` installed** at about 12:00Z. The queue was empty, there were no holds, and
+  protected job `04fa6dd5` had finished (blocked, its own preflight issue). Older versions are kept.
+- **The Mac's user granted Node access to Documents.** A launchd probe then read a checkout and ran `git`.
+- **`com.spashtai.test-worker` installed at 12:29Z**, pinned to `versions/42d4201…/cli.mjs`, `runs = 1`, with
+  a live heartbeat. It waits correctly while another session's release `ba49bf4d` runs under that session's
+  own worker.
+- **This documentation commit is not installed.** The live service stays pinned to `42d4201`. The docs commit
+  changes no runtime code.
+
+## Verification
+
+- **Earlier, on `cd3d1db`:**
+  - the gate-test discovery (`node --test tools/release-regression/test/*.test.mjs`) passed 75/75 three times
+    in a row;
+  - the coordinator suite passed 41/41.
+- **Real launchd self-test,** under a separate label with a synthetic home:
+  - start;
+  - a wait on the protected run;
+  - SIGKILL, followed by a launchd restart after about 22 s;
+  - a clean uninstall with no restart.
+- **Final-commit checks** for this branch, and for the branch merged with current `origin/main`: submitted to
+  the common queue as focused jobs, run by the unattended service. Results are recorded below.
+
+## Known limitations
+
+- **`SIGTERM` stops the service on purpose.** An intentional stop exits 0, which launchd does not restart. Only
+  abnormal exits restart. Use `service status` and `service reset` or `install` to bring it back.
+- **The "unmanaged" wait reason is broader than its name.** The worker's process probe also matches a
+  *coordinated* job's runner or voice processes, so while another worker's job runs, the service reports
+  "Existing unmanaged voice/release processes". This is cosmetic and safe.
+- **One-shot `work` writes no heartbeat.** Its liveness shows only through the job's `workerAlive`.
+- **The macOS privacy grant is tied to the Node binary.** After `brew upgrade node`, check `service status`. A
+  missing grant appears as a waiting reason and leaves jobs queued.
+- **Single machine only.** This is not a multi-machine scheduler, and the same user can still bypass the queue.
+
+## Rules for the next agent
+
+- **Use the common queue** for heavy checks:
+  `node "$HOME/.spashtai-testing/spasht-test.mjs" status --markdown`
+- **Join** matching active jobs. Preserve active runs, workers and holds.
+- **Service changes only when idle.** Do not restart, repin or upgrade the service while it owns a job.
+- **Never** grant macOS privacy access, enable voice concurrency or start paid experiments without the owner.
+- **Worker health, queue status, a pushed branch and focused completion are never a release pass.**
+  Production requires the complete canonical suite, its valid signed exact-commit/tree pass, and
+  `infra/ec2/deploy.sh`.
+
+## Evidence locations (private; do not share raw)
+
+- Queue state, job logs and the service log: `~/.spashtai-testing/`
+- Timing evidence: `worktrees/*/tools/voice-test-candidate/runs/release-*/` (`report.json` and `workflow.json`
+  metadata only)
+- Passed-release certificates referenced:
+  - `spashtai-goals-guardrail-release/.release-regression/runs/6e76f001…-1798001197063/`
+  - `spashtai-personal-access-recovery/.release-regression/runs/78d237c8…-1797946226051/`
