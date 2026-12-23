@@ -168,7 +168,7 @@ test('publicly readable private config is refused', async t => {
 });
 test('installer produces a durable usable launcher and startup hold without running tests', async t => {
   const f = fixture(t);
-  for (const file of ['core.mjs', 'cli.mjs', 'install.mjs']) f.put(path.join(f.root, 'tools/test-coordinator', file), fs.readFileSync(path.join(source, 'tools/test-coordinator', file)));
+  for (const file of ['core.mjs', 'cli.mjs', 'service.mjs', 'install.mjs']) f.put(path.join(f.root, 'tools/test-coordinator', file), fs.readFileSync(path.join(source, 'tools/test-coordinator', file)));
   git(f.root, 'add', '.'); git(f.root, 'commit', '-qm', 'Add fixture coordinator');
   const result = JSON.parse(execFileSync(process.execPath, [path.join(f.root, 'tools/test-coordinator/install.mjs'), '--home', f.home], { encoding: 'utf8' }));
   assert.equal(result.workerStarted, false); assert.equal(result.testsStarted, false);
