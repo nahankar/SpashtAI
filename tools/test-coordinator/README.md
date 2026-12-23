@@ -99,6 +99,8 @@ The supervised worker is a per-user LaunchAgent, `com.spashtai.test-worker`. It 
 `~/.spashtai-testing/versions/COMMIT/cli.mjs work --service`. It always runs an immutable installed version, never
 a mutable checkout.
 
+- **Stops wait for the running test.** `ExitTimeOut` is 6 hours: launchd waits that long between `SIGTERM`
+  and `SIGKILL`, and the worker defers `SIGTERM` until its test finishes. An idle worker exits at once.
 - **Startup and restart.** It starts at login and on installation. launchd restarts it only after an
   *abnormal* exit (`KeepAlive.SuccessfulExit=false`), at most every 30 s.
 - **Restart-loop guard.** Five starts within 10 minutes write `service/stopped.json`. The worker then exits 0,
@@ -241,9 +243,10 @@ raw errors. The maintenance record itself is `service/maintenance.json`.
 
 These are guards against accidental disruption by cooperating agents and scripts, not a security boundary.
 Any software running as the same macOS user can still run `launchctl bootout`/`disable`, send `SIGKILL`
-(which cannot be deferred), edit the plist or the state files, or fake an interactive terminal. A `bootout`
-during a test removes the worker immediately; its detached test child may continue, and the job is closed as
-blocked when the service next runs and the processes have gone. Audit records exist only for actions that go
+(which cannot be deferred), edit the plist or the state files, or fake an interactive terminal. With the
+6-hour `ExitTimeOut`, a direct `bootout` during a test waits for that test before the worker exits; a
+`SIGKILL`, a forced logout or a shutdown does not, and the job is then closed as blocked when the service
+next runs and its processes have gone. Versions installed before these guards use launchd's short default. Audit records exist only for actions that go
 through the coordinator; direct `launchctl` use is visible only as an unexpected unload. Recovery after a
 crash or reboot: check `status`; the service closes an interrupted job as blocked; resubmit for a fresh
 complete run. Use `recover --job` only for a job with no recorded child, after inspecting its process tree.

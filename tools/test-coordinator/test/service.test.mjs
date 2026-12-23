@@ -185,6 +185,7 @@ test('launchd definition pins an installed version, restarts only on failure and
     assert.ok(!text.includes('do-not-copy-into-service'));
     assert.match(text, /<key>KeepAlive<\/key><dict><key>SuccessfulExit<\/key><false\/><\/dict>/);
     assert.match(text, /<key>ThrottleInterval<\/key><integer>30<\/integer>/);
+    assert.match(text, /<key>ExitTimeOut<\/key><integer>21600<\/integer>/, 'a stop during a test waits for the deferred worker');
     assert.match(text, /<key>ProcessType<\/key><string>Standard<\/string>/);
     assert.match(text, new RegExp(`<string>${cli}</string>\\s*<string>work</string>\\s*<string>--service</string>`));
     const env = text.match(/<key>EnvironmentVariables<\/key>\s*<dict>([\s\S]*?)<\/dict>/)[1];

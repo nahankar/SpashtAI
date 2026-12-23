@@ -10,6 +10,10 @@ import { Coordinator, WorkerPresence, defaultHome, unmanagedRuns, workerRecords,
 
 export const LABEL = 'com.spashtai.test-worker';
 export const CRASH_WINDOW_MS = 10 * 60_000, CRASH_LIMIT = 5;
+// launchd waits this long between SIGTERM and SIGKILL. The worker defers a SIGTERM until its running test
+// finishes, so even a direct `launchctl bootout` during a test drains instead of killing the worker (the
+// longest release is two 150-minute voice groups plus builds). An idle worker still exits immediately.
+export const EXIT_TIMEOUT_SECONDS = 6 * 3600;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const readJson = (file, fallback) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; } };
 function writePrivate(file, value) {
@@ -186,6 +190,7 @@ ${args.map(a => `    <string>${xml(a)}</string>`).join('\n')}
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ThrottleInterval</key><integer>30</integer>
+  <key>ExitTimeOut</key><integer>${EXIT_TIMEOUT_SECONDS}</integer>
   <key>ProcessType</key><string>Standard</string>
   <key>Umask</key><integer>63</integer>
   <key>StandardOutPath</key><string>${xml(path.join(home, 'service', 'worker.log'))}</string>
