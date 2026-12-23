@@ -3,9 +3,6 @@
 **Verdict: unsafe on current resources. Plausibly safe after the changes listed below, but only after one
 bounded, owner-approved experiment.**
 
-**Next step:** the actionable implementation plan and experiment proposal is
-[PARALLEL-VOICE-PLAN.md](PARALLEL-VOICE-PLAN.md) (2026-12-23, awaiting owner approval).
-
 **Status: recommendation only.** No runner, policy, gate, coordinator or service behaviour was changed, and no
 voice or paid provider session was started for this assessment.
 
