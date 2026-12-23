@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import os from 'node:os';
@@ -93,6 +93,41 @@ export function processIdentity(pid) {
   } catch { return null; }
 }
 export const sameProcess = identity => !!identity && processIdentity(identity.pid)?.birth === identity.birth;
+const normalBirth = value => String(value || '').replace(/\s+/g, ' ').trim();
+export function processTable() {
+  // One read-only snapshot. Throws (fails closed) when process inspection is unavailable.
+  const listing = execFileSync('ps', ['-axo', 'pid=,pgid=,lstart='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 8 * 1024 * 1024 });
+  const rows = listing.split('\n').flatMap(line => {
+    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
+    return m ? [{ pid: Number(m[1]), pgid: Number(m[2]), birth: normalBirth(m[3]) }] : [];
+  });
+  if (!rows.some(r => r.pid === process.pid)) throw Error('Process inspection unavailable');
+  return rows;
+}
+export function orphanState(job, table) {
+  // live: its worker still owns it. child-running: worker gone, but its detached process group is still
+  // working. unknown-child: worker gone during a run whose child identity was never recorded (manual only).
+  // recoverable: worker, child and the child's whole process group have exited.
+  const alive = id => !!id && table.some(r => r.pid === id.pid && r.birth === normalBirth(id.birth));
+  if (alive(job.worker)) return 'live';
+  if (job.status === 'running' && !job.child) return 'unknown-child';
+  if (job.child && (alive(job.child) || table.some(r => r.pgid === job.child.pid || r.pid === job.child.pid))) return 'child-running';
+  return 'recoverable';
+}
+export const ACCESS_REASON = 'Worker cannot read the queued checkout within the time limit. On macOS, a launchd worker needs this Node binary allowed for the folder that holds the checkout (System Settings > Privacy & Security > Files and Folders or Full Disk Access). The job stays queued; the worker retries.';
+export function accessPreflight(candidate, { timeoutMs = 20_000 } = {}) {
+  // Runs in a disposable child so a pending macOS privacy prompt cannot hang the worker or a claimed job.
+  const script = `const fs=require('node:fs');const [root,...files]=JSON.parse(process.argv[1]);
+try{fs.readdirSync(root);for(const f of files){fs.closeSync(fs.openSync(f,'r'));}}
+catch(e){process.exit(['EPERM','EACCES'].includes(e.code)?3:0);}`;
+  const files = [candidate.file, candidate.publicKey].filter(Boolean);
+  const result = spawnSync(process.execPath, ['-e', script, JSON.stringify([candidate.root, ...files])],
+    { timeout: timeoutMs, killSignal: 'SIGKILL', stdio: 'ignore', env: process.env });
+  if (result.error?.code === 'ETIMEDOUT' || result.signal || result.status === 3) return { ok: false, reason: ACCESS_REASON };
+  // Any other problem (missing file, drift) is handled by the normal identity recheck, which blocks the job.
+  return { ok: true };
+}
+export const workerRuntime = () => ({ node: process.version, executable: process.execPath });
 export function unmanagedRuns() {
   // Inspection only. Never send a signal, adopt a certificate, or print command-line credentials.
   const listing = execFileSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
@@ -120,6 +155,55 @@ function recentProgress(job) {
     const stages = reports[0] ? read(reports[0]).stages : [];
     return stages.map(s => ({ id: String(s.id).replace(/[^a-z0-9_-]/gi, '').slice(0, 100), status: ['passed', 'failed', 'running'].includes(s.status) ? s.status : 'unknown' }));
   } catch { return []; }
+}
+
+export const coordinatorVersion = () => (import.meta.url.match(/\/versions\/([0-9a-f]{40})\//) || [])[1] || 'checkout';
+export const HEARTBEAT_SECONDS = 15, STALE_SECONDS = 90;
+export class WorkerPresence {
+  // Availability only. A heartbeat says a worker process is alive and polling; it never says a test passed.
+  constructor(home, mode) {
+    this.dir = path.join(path.resolve(home), 'workers'); privateDir(this.dir);
+    this.identity = processIdentity(process.pid); if (!this.identity) throw Error('Cannot identify coordinator worker');
+    this.file = path.join(this.dir, `${process.pid}.json`);
+    this.record = { ...this.identity, mode, version: coordinatorVersion(), ...workerRuntime(), startedAt: new Date().toISOString(), activity: { state: 'starting' } };
+  }
+  start() {
+    // Drop records of workers that no longer exist so status never mistakes them for availability.
+    for (const name of fs.readdirSync(this.dir)) {
+      try { const r = read(path.join(this.dir, name)); if (r.pid !== process.pid && !sameProcess(r)) fs.rmSync(path.join(this.dir, name)); } catch {}
+    }
+    this.write(); this.timer = setInterval(() => this.write(), HEARTBEAT_SECONDS * 1000); this.timer.unref?.();
+    return this;
+  }
+  update(activity) { this.record.activity = activity; this.write(); }
+  write() { try { atomic(this.file, { ...this.record, heartbeatAt: new Date().toISOString() }); } catch {} }
+  stop() { clearInterval(this.timer); try { fs.rmSync(this.file); } catch {} }
+}
+export function workerRecords(home) {
+  const dir = path.join(path.resolve(home), 'workers'); if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir).filter(n => /^\d+\.json$/.test(n)).flatMap(n => { try { return [read(path.join(dir, n))]; } catch { return []; } }).map(r => {
+    const age = Math.max(0, Math.round((Date.now() - Date.parse(r.heartbeatAt)) / 1000));
+    const alive = sameProcess(r);
+    const activity = r.activity && typeof r.activity === 'object' ? { state: String(r.activity.state || 'unknown').slice(0, 40), ...(r.activity.reason ? { reason: String(r.activity.reason).slice(0, 400) } : {}), ...(r.activity.job ? { job: String(r.activity.job).slice(0, 64) } : {}) } : { state: 'unknown' };
+    return { pid: r.pid, mode: r.mode, version: r.version, node: r.node, startedAt: r.startedAt, heartbeatAt: r.heartbeatAt, heartbeatAgeSeconds: age,
+      health: !alive ? 'dead' : age > STALE_SECONDS ? 'stale' : 'live', activity };
+  });
+}
+export function serviceMarker(home) {
+  const file = path.join(path.resolve(home), 'service', 'stopped.json');
+  try { const m = read(file); return { stopped: true, reason: String(m.reason || '').slice(0, 300), at: m.at }; } catch { return undefined; }
+}
+export function diagnose(jobs, workers, service) {
+  // Worker availability diagnostics. None of these is a test outcome.
+  const out = [], queued = jobs.filter(j => j.status === 'queued'), active = jobs.filter(j => ['starting', 'running'].includes(j.status));
+  const continuous = workers.filter(w => w.health === 'live' && ['service', 'watch'].includes(w.mode));
+  if (service?.stopped) out.push(`SERVICE STOPPED: the supervised worker stopped itself (${service.reason}). Investigate its log, then run: service reset`);
+  for (const j of active) if (j.workerAlive === false) out.push(`ORPHANED JOB ${j.id}: its worker is gone${j.childAlive ? ' but its test process is still running' : ''}. It is never retried or passed; a continuous worker marks it blocked after all of its processes exit`);
+  if (queued.length && !continuous.length) out.push(active.some(j => j.workerAlive) ? `NO CONTINUOUS WORKER: ${queued.length} queued job(s) will not start after the active job unless the service or work --watch is running`
+    : `QUEUED WITHOUT WORKER: ${queued.length} queued job(s) and no live worker heartbeat. Install/reset the service or run work --watch`);
+  for (const w of workers) if (w.health !== 'live' && w.mode === 'service') out.push(`SERVICE WORKER ${w.pid} heartbeat is ${w.health} (${w.heartbeatAgeSeconds}s old)`);
+  for (const w of continuous) if (queued.length && w.activity.state === 'waiting' && w.activity.reason) out.push(`Worker ${w.pid} (${w.mode}) is waiting: ${w.activity.reason}`);
+  return out;
 }
 
 export class Coordinator {
@@ -172,15 +256,18 @@ export class Coordinator {
     // Writers publish with an atomic rename, so observers need no write lock or queue mutation.
     const state = fs.existsSync(this.stateFile) ? read(this.stateFile) : { schema: 1, holds: [], jobs: [] };
     if (state.schema !== 1) throw Error('Unsupported coordinator state schema');
-    return { schema: 1, holds: state.holds, jobs: state.jobs.map(j => ({
+    const jobs = state.jobs.map(j => ({
       id: j.id, label: j.label, profile: j.profile, status: j.status, root: j.root, commit: j.commit,
       requesters: j.requesters, submittedAt: j.submittedAt, startedAt: j.startedAt, finishedAt: j.finishedAt,
       elapsedSeconds: j.startedAt ? Math.max(0, Math.round((Date.parse(j.finishedAt || new Date().toISOString()) - Date.parse(j.startedAt)) / 1000)) : 0,
-      reason: j.reason, evidence: j.evidence, log: j.log, stages: terminal.has(j.status) ? (j.stages || []) : recentProgress(j),
+      reason: j.reason, recovery: j.recovery, evidence: j.evidence, log: j.log, stages: terminal.has(j.status) ? (j.stages || []) : recentProgress(j),
       workerAlive: !terminal.has(j.status) && j.worker ? sameProcess(j.worker) : undefined,
       childAlive: !terminal.has(j.status) && j.child ? sameProcess(j.child) : undefined,
       deploymentEligible: j.status === 'passed' && j.profile === 'release' ? 'Reverify canonical certificate and production gate; queue status alone never authorizes deployment' : false,
-    })) };
+    }));
+    const workers = workerRecords(this.home), service = serviceMarker(this.home);
+    return { schema: 1, holds: state.holds, jobs, workers, ...(service ? { service } : {}), diagnostics: diagnose(jobs, workers, service),
+      note: 'Worker availability and successful submission never mean tests passed' };
   }
   async recover(id) {
     return this.transaction(state => {
@@ -194,19 +281,56 @@ export class Coordinator {
       j.status = 'blocked'; j.reason = 'Worker interrupted; evidence preserved, no pass inferred'; j.finishedAt = new Date().toISOString(); return { recovered: id };
     });
   }
-  async workOnce({ probe = unmanagedRuns } = {}) {
+  async workOnce({ probe = unmanagedRuns, autoRecover = false, processes = processTable, access = accessPreflight, onClaim } = {}) {
     // Fail closed if process inspection is unavailable. A hold is still needed for legacy multi-command gaps.
     const observed = probe();
     if (observed.length) return { state: 'waiting', reason: 'Existing unmanaged voice/release processes', processes: observed };
+    const runtime = workerRuntime();
+    const pick = await this.transaction(state => {
+      const recovered = [], orphans = {};
+      const active = state.jobs.filter(j => ['starting', 'running'].includes(j.status));
+      if (autoRecover && active.length) {
+        const table = processes();
+        for (const j of active) {
+          orphans[j.id] = orphanState(j, table);
+          // Never retried and never passed: the interrupted job is closed as blocked, evidence untouched.
+          if (orphans[j.id] === 'recoverable') {
+            j.status = 'blocked'; j.reason = 'Worker interrupted; evidence preserved, no pass inferred';
+            j.recovery = 'automatic'; j.finishedAt = new Date().toISOString(); recovered.push(j.id);
+          }
+        }
+      }
+      const done = extra => ({ ...extra, ...(recovered.length ? { recovered } : {}) });
+      if (state.holds.length) return done({ waiting: 'Operator hold for existing runs' });
+      const owner = state.jobs.find(j => ['starting', 'running'].includes(j.status));
+      if (owner) {
+        const reason = orphans[owner.id] === 'child-running' ? `Active job ${owner.id} lost its worker; waiting for its remaining processes to exit, then it will be marked blocked`
+          : orphans[owner.id] === 'unknown-child' ? `Active job ${owner.id} lost its worker and has no recorded child; inspect its processes, then use recover --job`
+          : 'Another coordinated job owns the heavy-test slot';
+        return done({ waiting: reason, job: owner.id });
+      }
+      const head = state.jobs.find(j => j.status === 'queued'); if (!head) return done({ waiting: 'Queue empty' });
+      // Queue order is strict: an incompatible head job is reported, never skipped or silently blocked.
+      if (head.node !== runtime.node || head.executable !== runtime.executable) {
+        return done({ waiting: `Next queued job ${head.id} was submitted with Node ${head.node} (${head.executable}); this worker runs Node ${runtime.node} (${runtime.executable}). Start a worker with that runtime, or cancel and resubmit`, job: head.id });
+      }
+      return done({ candidate: { id: head.id, root: head.root, file: head.file, publicKey: head.publicKey } });
+    });
+    const recovered = pick.recovered ? { recovered: pick.recovered } : {};
+    if (pick.waiting) return { state: 'waiting', reason: pick.waiting, ...(pick.job ? { job: pick.job } : {}), ...recovered };
+    const reachable = access(pick.candidate);
+    if (!reachable.ok) return { state: 'waiting', reason: reachable.reason, job: pick.candidate.id, ...recovered };
     const job = await this.transaction(state => {
       if (state.holds.length) return { waiting: 'Operator hold for existing runs' };
       if (state.jobs.some(j => ['starting', 'running'].includes(j.status))) return { waiting: 'Another coordinated job owns the heavy-test slot' };
-      const j = state.jobs.find(j => j.status === 'queued'); if (!j) return { waiting: 'Queue empty' };
+      const j = state.jobs.find(j => j.status === 'queued');
+      if (!j || j.id !== pick.candidate.id) return { waiting: 'Queue changed during preflight; retrying' };
       j.status = 'starting'; j.startedAt = new Date().toISOString(); j.worker = processIdentity(process.pid);
       if (!j.worker) throw Error('Cannot identify coordinator worker');
       return structuredClone(j);
     });
-    if (job.waiting) return { state: 'waiting', reason: job.waiting };
+    if (job.waiting) return { state: 'waiting', reason: job.waiting, ...recovered };
+    onClaim?.(job.id);
     const update = fn => this.transaction(state => fn(state.jobs.find(j => j.id === job.id)));
     try {
       const environment = read(privateFile(job.environmentFile));
@@ -283,6 +407,9 @@ export function markdownStatus(state) {
   const cell = value => String(value ?? '').replaceAll('|', '\\|').replace(/[\r\n]/g, ' ');
   return ['# SpashtAI common test queue', '',
     ...(state.holds.length ? state.holds.map(h => `Hold: ${cell(h.reason)} (${h.id})`) : ['No operator holds.']), '',
+    '## Worker availability (not test results)', '',
+    ...((state.workers || []).length ? state.workers.map(w => `- Worker ${w.pid} (${w.mode}, ${w.version.slice(0, 12)}, Node ${w.node}): ${w.health}, heartbeat ${w.heartbeatAgeSeconds}s ago, ${w.activity.state}${w.activity.reason ? ' — ' + cell(w.activity.reason) : ''}`) : ['- No worker heartbeat recorded.']),
+    ...(state.diagnostics || []).map(d => `- **${cell(d)}**`), '',
     '| Job | Owners | Profile | Commit | Status | Minutes |', '| --- | --- | --- | --- | --- | --- |',
     ...state.jobs.map(j => `| ${j.id} | ${cell(j.requesters.join(', '))} | ${j.profile} | ${j.commit.slice(0, 12)} | ${j.status} | ${(j.elapsedSeconds / 60).toFixed(1)} |`),
     ...state.jobs.flatMap(j => ['', `## ${cell(j.label)} — ${j.id}`, `Checkout: ${cell(j.root)}`,

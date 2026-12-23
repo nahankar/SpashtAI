@@ -1,12 +1,17 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
 import { Coordinator, defaultHome, repairLock, isTerminal, markdownStatus } from './core.mjs';
+import { runWorker, serviceCommand } from './service.mjs';
 
 const help = `SpashtAI common test coordinator (local Mac/Linux, one heavy job at a time)
   status [--markdown]
   submit --root CHECKOUT --config PRIVATE_JSON --public-key TRUSTED_PUBLIC_KEY --owner LABEL [--label LABEL]
   submit --profile focused --root CHECKOUT --plan PRIVATE_JSON --owner LABEL
-  work [--watch]                  Run queued work; holds and existing runs block launch
+  work                            Attempt at most one queued job, then exit
+  work --watch                    Keep working in this terminal (heartbeat, recovers orphaned jobs as blocked)
+  work --service                  Supervised worker entry point used by launchd; do not run by hand
+  service install [--node PATH] [--dry-run]   Install/start the per-user launchd worker (macOS)
+  service status | disable | uninstall | reset | plist   (--service-label only for isolated self-tests)
   follow --job ID [--seconds 60]  Follow only; never launches or modifies tests
   hold --reason LABEL            Reserve resources for existing unmanaged runs
   release-hold --id ID            Release only after existing runs finish
@@ -21,7 +26,7 @@ try {
     home: { type: 'string' }, root: { type: 'string' }, config: { type: 'string' }, 'public-key': { type: 'string' },
     profile: { type: 'string' }, plan: { type: 'string' }, owner: { type: 'string' }, label: { type: 'string' },
     job: { type: 'string' }, id: { type: 'string' }, reason: { type: 'string' }, seconds: { type: 'string' },
-    watch: { type: 'boolean' }, help: { type: 'boolean' }, markdown: { type: 'boolean' },
+    watch: { type: 'boolean' }, service: { type: 'boolean' }, node: { type: 'string' }, 'service-label': { type: 'string' }, 'dry-run': { type: 'boolean' }, help: { type: 'boolean' }, markdown: { type: 'boolean' },
   } });
   const command = positionals[0];
   if (values.help || !command) { console.log(help); }
@@ -35,6 +40,8 @@ try {
     else if (command === 'cancel') print(await c.cancel(values.job));
     else if (command === 'recover') print(await c.recover(values.job));
     else if (command === 'repair-lock') print(await repairLock(home));
+    else if (command === 'service') print(await serviceCommand(positionals[1], { home, node: values.node, dryRun: values['dry-run'], ...(values['service-label'] ? { label: values['service-label'] } : {}) }));
+    else if (command === 'work' && (values.service || values.watch)) process.exitCode = await runWorker({ home, mode: values.service ? 'service' : 'watch' });
     else if (command === 'work') {
       let previous;
       do {

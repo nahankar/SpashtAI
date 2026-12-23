@@ -68,19 +68,120 @@ Before starting and after execution, the worker rechecks identity. Drift blocks 
 another commit or rewrite the queued request. Keep a queued checkout and its credentials stable, or cancel
 and resubmit. Avoid changing cookies in the middle of an attested run. Different profile results never merge.
 
-## Release the startup hold, then explicitly start one worker
+## Release the startup hold, then start a worker
 
 ```sh
 node "$HOME/.spashtai-testing/spasht-test.mjs" status
 # After confirming all pre-existing runs have finished:
 node "$HOME/.spashtai-testing/spasht-test.mjs" release-hold --id HOLD_ID
-node "$HOME/.spashtai-testing/spasht-test.mjs" work --watch
 ```
 
-Without `--watch`, `work` attempts at most one job. Several workers are safe: an atomic shared state lock
-and active reservation permit **one heavy job at a time**. A second worker waits. This initial version
-deliberately does not increase voice concurrency or change scenario durations. Faster isolated parallel
-lanes can be added separately after measurement; 12 GB Docker memory alone is not proof they are safe.
+The first installation adds a startup hold. Upgrades never add or release holds; an existing hold stays until
+an operator confirms the protected runs it covers have entirely finished.
+
+Several workers are safe: an atomic shared state lock and active reservation permit **one heavy job at a
+time**. A second worker waits. This version deliberately does not increase voice concurrency or change
+scenario durations. Faster isolated parallel lanes need separate measurement; 12 GB Docker memory alone is not
+proof they are safe.
+
+- `work` attempts at most one job, then exits. Queued jobs submitted later stay queued.
+- `work --watch` keeps working in that terminal. It writes a heartbeat and survives transient errors.
+- `work --service` is the launchd entry point (below). Do not run it by hand.
+
+## Unattended worker (macOS launchd)
+
+Why jobs could stay queued: before this, a worker existed only while someone ran `work` in a terminal. One-shot
+`work` exited after a single job. `work --watch` exited on its first transient error, such as a 3-second state-lock
+wait. A worker whose terminal closed left its detached test running and the heavy slot reserved, so nothing
+else could start until someone ran `recover` by hand.
+
+The supervised worker is a per-user LaunchAgent, `com.spashtai.test-worker`. It runs
+`~/.spashtai-testing/versions/COMMIT/cli.mjs work --service`. It always runs an immutable installed version, never
+a mutable checkout.
+
+- **Startup and restart.** It starts at login and on installation. launchd restarts it only after an
+  *abnormal* exit (`KeepAlive.SuccessfulExit=false`), at most every 30 s.
+- **Restart-loop guard.** Five starts within 10 minutes write `service/stopped.json`. The worker then exits 0,
+  so launchd stops restarting it. Status shows `SERVICE STOPPED` until an operator runs `service reset`.
+- **Environment.** It has `HOME` and a fixed system `PATH` (for `git`/`ps`) only. Every job still runs with its
+  own captured submitter environment. The service never supplies credentials, provider settings or test flags.
+- **Unchanged checks.** The existing rules apply unchanged: holds, unmanaged-process detection, strict queue
+  order, request identity, the exact-commit/tree recheck and canonical signature verification.
+- **Node runtime.** A queued job submitted with a different Node runtime is reported, never skipped or blocked.
+  Run a worker with that runtime, or cancel and resubmit.
+- **Privacy access preflight.** Before claiming a job, a disposable child process checks it can read the
+  checkout. A pending macOS privacy prompt therefore leaves the job **queued**, with an explanatory reason,
+  instead of hanging a claimed job.
+- **Interrupted jobs.** A job whose worker died is closed as **blocked** ("Worker interrupted; evidence
+  preserved, no pass inferred", `recovery: automatic`). This happens only after the worker, its child and the
+  child's whole detached process group have exited, and only if process inspection works. A running job with
+  no recorded child is never closed automatically. Nothing is retried and no success is inferred. Partial
+  evidence is left untouched.
+- **Availability is not success.** Heartbeats, service start and successful submission are worker
+  availability only. Only each job's own outcome, and for releases the canonical signed certificate, says
+  anything about tests.
+
+### Installation and activation
+
+Install from a clean committed coordinator checkout. The installer refuses while a coordinated job is active.
+
+```sh
+node tools/test-coordinator/install.mjs
+node "$HOME/.spashtai-testing/spasht-test.mjs" service install --dry-run   # review the plist
+node "$HOME/.spashtai-testing/spasht-test.mjs" service install
+node "$HOME/.spashtai-testing/spasht-test.mjs" service status
+```
+
+**One-time macOS privacy grant (required when checkouts live under `~/Documents`, `~/Desktop` or
+`~/Downloads`).** A launchd process has no Terminal privacy grant of its own. Reading a protected folder
+triggers a privacy prompt for the Node binary, and the read waits until someone answers it. Until access is
+granted, the worker reports the job as waiting with the access reason, and the job stays queued.
+
+1. Open System Settings > Privacy & Security > Files and Folders, and allow `node` the Documents folder. Full
+   Disk Access also works. Only the Mac's user can do this; agents must not.
+2. On Apple Silicon, Homebrew `node` is ad-hoc signed, so the grant may be tied to the exact build. After
+   `brew upgrade node`, confirm access again with `service status`.
+
+Upgrade: run `install.mjs`, then `service install` again while the service is idle. It refuses while the
+service worker owns an active job.
+
+### Status and diagnostics
+
+`status`, and `status --markdown` under "Worker availability", list every worker's mode, version, Node,
+heartbeat age and current activity, plus these diagnostics:
+
+| Diagnostic | Meaning |
+| --- | --- |
+| `QUEUED WITHOUT WORKER` | Queued jobs and no live worker heartbeat. |
+| `NO CONTINUOUS WORKER` | Only a one-shot worker is active. Later queued jobs will strand. |
+| `ORPHANED JOB` | A job's worker is gone. It is closed as blocked once its processes exit. |
+| `SERVICE STOPPED` | The restart-loop guard stopped the service. |
+| `Worker … is waiting: …` | The hold, unmanaged run, runtime or privacy reason blocking the next start. |
+
+`service status` adds the launchd state (`state`, `pid`, `runs`, last exit) and the log path. The log lives at
+`~/.spashtai-testing/service/worker.log` (private) and holds fixed event messages only, never environment
+values or raw errors.
+
+### Disable, uninstall and recovery
+
+```sh
+node "$HOME/.spashtai-testing/spasht-test.mjs" hold --reason "maintenance"   # stop new starts first
+node "$HOME/.spashtai-testing/spasht-test.mjs" service disable               # bootout + stay off after reboot
+node "$HOME/.spashtai-testing/spasht-test.mjs" service uninstall             # also removes the plist
+node "$HOME/.spashtai-testing/spasht-test.mjs" service reset                 # after a restart-loop stop
+```
+
+`disable` and `uninstall` refuse while the service worker runs a job, because stopping it would orphan that job.
+They never touch jobs, holds, evidence or test processes. After a crash or reboot:
+
+1. Check `status`.
+2. The service closes the interrupted job as blocked once its processes have gone.
+3. Resubmit for a fresh complete run.
+
+Use `recover --job` only for a job with no recorded child, after inspecting its process tree yourself.
+
+Linux has no launchd. Run `work --watch` under a `systemd --user` unit with `Restart=on-failure` and
+`Environment=HOME=… PATH=/usr/bin:/bin`. The same heartbeat, guard and recovery rules apply.
 
 The worker also checks for recognizable unmanaged voice/release processes and refuses launch if process
 inspection fails. This is defense in depth, not perfect discovery: arbitrary wrappers and gaps between
@@ -149,6 +250,7 @@ directly launching commands. No additional Cursor or Claude rule files are requi
   There is no automatic age-based lock stealing or expiry that could overlap long voice sessions.
 - Closing the worker terminal may leave its detached child working. Do not start duplicates or kill
   unrelated processes; inspect status/logs before recovery. Workers never silently retry failed jobs.
+  A continuous worker (service or `--watch`) closes such a job as blocked only after all of its processes exit.
 
 Keep private configuration, signing keys, auth and model caches in durable private directories, not `/tmp`.
 Do not commit queue state, raw recordings, traces, logs or credentials. Retention is manual so evidence
@@ -156,8 +258,12 @@ is not silently deleted underneath another reviewer.
 
 ## Verify coordinator changes without real voice sessions
 
-Run `node --test tools/test-coordinator/test/core.test.mjs`. The tests use disposable synthetic Git
+Run `node --test tools/test-coordinator/test/*.test.mjs`. The tests use disposable synthetic Git
 repositories, ephemeral test-only signing keys, and trivial commands. They exercise concurrency, queued
 revision/config drift, private output, holds, failed and unsigned releases, and focused/release separation.
+`service.test.mjs` runs the real continuous worker loop in separate processes through a test-only harness against
+synthetic homes. It covers kill-and-replace without duplicate execution, automatic blocked closure, holds, one
+service instance, the restart-loop guard, environment preservation under a minimal launchd-like environment,
+runtime and privacy waits, and the launchd definition.
 They do **not** certify application voice behavior. A bridge in the existing gate-test discovery includes
 these tests in future complete release runs without removing any existing stage or scenario.
