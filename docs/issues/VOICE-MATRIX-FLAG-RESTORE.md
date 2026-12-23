@@ -1,0 +1,108 @@
+# Issue: a killed organization voice matrix leaves `interview_conversation` mutated (2026-12-23)
+
+**Type:** correctness issue in the existing **sequential** release runner. It is independent of parallel
+voice testing.
+**Status:** open. The finding is verified; the fix is proposed but not implemented. Release checks, signing
+and deployment controls are unchanged.
+
+## Finding
+
+`tools/release-regression/voice-matrix.mjs`, organization context:
+
+1. It reads the platform-wide `PlatformFeatureFlag` row `interview_conversation` as `original` (line 31).
+2. Before each scenario it updates that row (lines 34-35). For example, `disabled: true` for
+   `manual-interview`.
+3. It runs the scenario with a blocking `spawnSync` (line 40).
+4. It restores `original` in a `finally` block (lines 43-48).
+
+The file registers **no signal handler**. The canonical runner starts each stage as the leader of its own
+process group (`run.mjs:38`, `detached: true`). At the stage timeout it sends `SIGTERM` to that group, then
+`SIGKILL` 10 s later (`run.mjs:42-43`).
+
+Node's default `SIGTERM` action ends the process **without running `finally`**. `SIGKILL` can never be handled.
+In either case the flag keeps the value of the scenario that was running.
+
+## Verification
+
+- **Synthetic reproduction.** A script mirrors the structure above: it writes "mutated", runs a blocking
+  `spawnSync`, and writes "restored" in `finally`, with no handler. Results:
+
+  | Run | Final value |
+  | --- | --- |
+  | Uninterrupted | `restored` |
+  | `SIGTERM` | `mutated` |
+  | `SIGKILL` | `mutated` |
+
+  No database, voice session or provider was used.
+- **Source.** Lines as cited, on `main` b2519fd.
+
+## Consequences
+
+- **Verified mechanism:** the lane's fixture database keeps a scenario-specific global flag after a timeout or
+  forced stop.
+- **Inferred impact:**
+  - The next organization run reads the mutated value as `original`, so its `finally` "restores" the wrong
+    state, and the error becomes persistent.
+  - The flag is global (`apps/server/src/interviews/practice/access.ts:59-60`), and Personal runs before
+    organization in the same stack. So the next release's Personal group, and any manual testing on that
+    stack, can run with interview conversation unexpectedly disabled. This can cause false failures. It
+    could also hide a regression in whichever mode was left enabled.
+
+  No recorded run has been shown to have hit this.
+- **Other triggers:** a forced stop of the runner, worker or host, or a logout or shutdown during the
+  organization group.
+
+## Proposed fix (cleanup is reconciled, not assumed)
+
+A signal handler alone is not enough: `SIGKILL`, a crash or a power loss skips it. The fix makes the next
+run repair the state, and makes a release refuse to pass while the state is unverified.
+
+1. **Durable restore journal before any mutation.**
+   - Before the first update, write a private restore record. It holds the original `hidden`, `enabled` and
+     `disabled` values, a run id, and a hash of the fixture database URL. Write it atomically and fsync it,
+     in a private directory beside the runner configuration.
+   - Delete the record only after a successful restore has been read back and verified.
+2. **Reconcile on every start, before reading `original`.**
+   - `voice-matrix.mjs`, `voice:preflight` and the canonical runner's pre-voice step each look for a pending
+     record for that fixture database.
+   - If one exists, restore the journaled values, read them back, then clear the record. The recovery is
+     noted in private evidence.
+   - If reconciliation fails, the stage is blocked. This fixes the "mutated value becomes original" chain.
+3. **Prompt restore on a catchable stop.**
+   - Replace the blocking `spawnSync` with an async child, so `SIGTERM`, `SIGINT` and `SIGHUP` handlers can
+     run.
+   - On a signal, forward it to the scenario child, restore the flag, and exit. All of this must finish
+     inside the runner's 10 s escalation window, or the next start's reconciliation repairs it.
+   - This is a fast path, not the guarantee.
+4. **Independent check by the runner.**
+   - After the organization stage ends, whether it passed, failed or timed out, the canonical runner (a
+     separate process) compares the flag with the snapshot taken before the stage.
+   - On a mismatch, or if a restore record is still pending, it reconciles and records a blocking cleanup
+     failure. The runner never signs while a restore record is pending.
+5. **Option to investigate: remove the global mutation.**
+   - The manual scenario could use a learner whose access already excludes conversation, so the org matrix
+     would not have to change a platform-wide row at all.
+   - As the code stands this does not work for organization runs: inside a workspace data scope,
+     `access.ts:62` returns `true` without checking per-user grants. Only Personal honours them. So this
+     option needs an access-model change and product review.
+   - It would also remove a blocker for parallel lanes.
+
+**Tests (synthetic, no voice).**
+
+- A stub matrix is killed with `SIGTERM` and with `SIGKILL` during a scenario. In both cases the next start
+  reconciles the flag to its journaled original value.
+- A pending record blocks signing.
+- A failed reconciliation blocks the stage.
+- An uninterrupted run leaves no record.
+
+**Limits.** Between a forced stop and the next reconciliation, the fixture database stays mutated. Status
+and preflight should report a pending restore record so people know. Restoration is therefore *eventual and
+verified*, not guaranteed at the moment of termination.
+
+## Scope
+
+- This change touches only the voice-matrix fixture lifecycle and the runner's cleanup check. Every
+  mandatory stage, scenario, signature check, exact-commit/tree binding and `infra/ec2/deploy.sh` stays as
+  it is.
+- Because it changes the canonical runner, it needs its own review and a complete signed release run
+  before any production use.
