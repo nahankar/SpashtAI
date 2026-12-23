@@ -10,7 +10,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { PrismaClient } from '@prisma/client';
 import { policy } from './policy.mjs';
-import { FLAG, RecoveryError, beginFlagRun, defaultRecoveryDirectory, newOwner, prismaFlagStore, readRecord,
+import { FLAG, RecoveryError, beginFlagRun, defaultRecoveryDirectory, newOwner, prismaFlagStore, recoveryStatus,
   reconcileFlag, resolveRecovery, targetIdentity } from './flag-recovery.mjs';
 
 export function fixtureDatabase(value) {
@@ -24,6 +24,10 @@ export const scenarioFlag = scenario => ({ hidden: false, enabled: true, disable
 export const SIGNALS = Object.freeze({ SIGHUP: 1, SIGINT: 2, SIGTERM: 15 });
 export const STOP_GRACE_MS = 5_000;   // inside the canonical runner's 10 s SIGTERM->SIGKILL escalation
 
+/** The same database URL limited to one pooled connection, so a session advisory lock stays on that connection. */
+export function singleConnection(value) {
+  const u = new URL(value); u.searchParams.set('connection_limit', '1'); return u.toString();
+}
 /** Opens the isolated fixture database and binds recovery to it (host, port, database, workspace id; no credentials). */
 export async function openFixture(voice, scope) {
   const url = fixtureDatabase(voice.fixtureDatabaseUrl);
@@ -31,7 +35,8 @@ export async function openFixture(voice, scope) {
   try {
     const workspace = await db.workspace.findUnique({ where: { slug: scope.slug }, select: { id: true, slug: true, name: true } });
     if (workspace?.name !== 'Release regression lab') throw Error('Dedicated voice workspace marker missing');
-    return { db, store: prismaFlagStore(db), target: targetIdentity(url, workspace), dir: voice.flagRecoveryDirectory || defaultRecoveryDirectory() };
+    const store = prismaFlagStore(db, { openSession: () => new PrismaClient({ datasourceUrl: singleConnection(url) }) });
+    return { db, store, target: targetIdentity(url, workspace), dir: voice.flagRecoveryDirectory || defaultRecoveryDirectory() };
   } catch (error) { await db.$disconnect().catch(() => {}); throw error; }
 }
 
@@ -90,11 +95,8 @@ export async function runMatrix({ scenarios, flagRun = null, runScenario, signal
 async function recoveryCommand(values, voice, scope) {
   const fixture = await openFixture(voice, scope);
   try {
-    if (values.recovery === 'status') {
-      const record = readRecord(fixture.dir, fixture.target);
-      return record ? { pending: true, recordId: record.recordId, owner: { runId: record.owner.runId, pid: record.owner.pid, label: record.owner.label },
-        createdAt: record.createdAt, writes: record.writes.length } : { pending: false };
-    }
+    // Read-only: pending record (or why it is unreadable), the current row, ownership and the configured baseline.
+    if (values.recovery === 'status') return recoveryStatus({ store: fixture.store, dir: fixture.dir, target: fixture.target, baseline: voice.fixtureFlagBaseline });
     if (values.recovery === 'reconcile') return { outcome: await reconcileFlag({ store: fixture.store, dir: fixture.dir, target: fixture.target }) };
     if (values.recovery === 'resolve') return { outcome: await resolveRecovery({ store: fixture.store, dir: fixture.dir, target: fixture.target, recordId: values.record, action: values.action }) };
     throw Error('Use --recovery status|reconcile|resolve');

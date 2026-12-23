@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
@@ -12,7 +12,12 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../.
 const commit = 'a'.repeat(40), tree = 'b'.repeat(40), digest = 'c'.repeat(64);
 const pair = () => generateKeyPairSync('ed25519', { privateKeyEncoding: { format: 'pem', type: 'pkcs8' }, publicKeyEncoding: { format: 'pem', type: 'spki' } });
 const keys = pair();
-function payload() { return { schema: 1, commit, tree, policyDigest, outcome: 'passed', startedAt: new Date(Date.now() - 1000).toISOString(), finishedAt: new Date().toISOString(), stages: policy.stages.map(id => ({ id, status: 'passed', exit: 0, evidenceDigest: digest, ...(['voice-personal', 'voice-organization'].includes(id) ? { scenarios: policy.scenarios.map(scenario => ({ scenario, passed: 15 })) } : {}), ...(id.startsWith('production-role-permissions') ? roleEvidence() : {}) })) }; }
+function flagEvidence(start) {
+  const first = new Date(start - 60_000).toISOString(), restored = new Date(start + 400).toISOString();
+  return policy.fixtureFlagChecks.map((phase, i) => ({ phase, checkedAt: new Date(start + 100 + i * 200).toISOString(),
+    hidden: false, enabled: true, disabled: false, audience: 'SELECTED_USERS', updatedAt: i < 2 ? first : restored }));
+}
+function payload() { const start = Date.now() - 1000; return { schema: 1, commit, tree, policyDigest, outcome: 'passed', startedAt: new Date(start).toISOString(), finishedAt: new Date().toISOString(), fixtureFlag: flagEvidence(start), stages: policy.stages.map(id => ({ id, status: 'passed', exit: 0, evidenceDigest: digest, ...(['voice-personal', 'voice-organization'].includes(id) ? { scenarios: policy.scenarios.map(scenario => ({ scenario, passed: 15 })) } : {}), ...(id.startsWith('production-role-permissions') ? roleEvidence() : {}) })) }; }
 function roleEvidence() {
  const t=policy.productionRole,challenge='12345678-1234-4234-8234-123456789abc';
  return {challenge,productionRole:{schema:1,outcome:'passed',credentialSource:'ec2-instance-profile',commit,nonce:challenge,
@@ -31,7 +36,22 @@ for (const [name, change] of [
   ['missing voice scenario', p => p.stages.find(s=>s.id==='voice-organization').scenarios.pop()],
   ['duplicate voice scenario', p => {const s=p.stages.find(s=>s.id==='voice-organization');s.scenarios[1]=s.scenarios[0]}],
   ['zero voice assertions', p => p.stages.find(s=>s.id==='voice-organization').scenarios[0].passed = 0], ['preflight only', p => p.outcome = 'preflight-ready'],
+  // Policy v3: signed fixture-flag recovery evidence.
+  ['no fixture-flag evidence (v2-shaped report)', p => delete p.fixtureFlag], ['missing pre-sign flag check', p => p.fixtureFlag.pop()],
+  ['flag checks out of order', p => p.fixtureFlag.reverse()], ['unknown flag check', p => p.fixtureFlag[1].phase = 'reporting the failure'],
+  ['flag check outside the run', p => p.fixtureFlag[0].checkedAt = new Date(Date.parse(p.startedAt) - 5000).toISOString()],
+  ['flag check after finish', p => p.fixtureFlag[3].checkedAt = new Date(Date.parse(p.finishedAt) + 5000).toISOString()],
+  ['flag not at one value', p => p.fixtureFlag[2].disabled = true], ['flag audience changed', p => p.fixtureFlag[3].audience = 'EVERYONE'],
+  ['flag written during Personal', p => p.fixtureFlag[1].updatedAt = new Date().toISOString()],
+  ['flag written after the matrix restored it', p => p.fixtureFlag[3].updatedAt = new Date().toISOString()],
+  ['malformed flag evidence', p => p.fixtureFlag[0].hidden = 'false'], ['unparseable flag updatedAt', p => p.fixtureFlag[0].updatedAt = 'soon'],
 ]) test(`blocks ${name}`, () => { const p = payload(); change(p); assert.throws(() => validatePayload(p, commit)); });
+test('evidence from the earlier required policy (v2, no fixture-flag recovery) is rejected explicitly', () => {
+  const p = payload(); delete p.fixtureFlag; p.policyDigest = createHash('sha256').update(JSON.stringify({ ...policy, version: 2, fixtureFlagChecks: undefined })).digest('hex');
+  assert.throws(() => validatePayload(p, commit), /different required policy \(this commit requires v3.*Earlier evidence is never accepted/);
+  assert.throws(() => signReport(p, keys.privateKey), /different required policy/, 'the runner cannot sign it either');
+  assert.equal(policy.version, 3); assert.deepEqual(policy.fixtureFlagChecks, ['before-voice', 'after-voice-personal', 'after-voice-organization', 'before-signing']);
+});
 test('rejects tampering and an untrusted signing key', () => {
   const e = signReport(payload(), keys.privateKey);
   assert.throws(() => verifyReport(e, pair().publicKey, commit));

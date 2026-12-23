@@ -131,3 +131,34 @@ verified*, not guaranteed at the moment of termination.
 - **Not instantaneous.** After SIGKILL, a crash or a reboot, restoration happens at the next reconciliation.
   An intervening change, an unverifiable restore or a corrupt record needs operator action, which is
   documented in `tools/release-regression/README.md`.
+
+## Review against `origin/main` 64111de (second commit on the branch)
+
+A review of the first fix found these gaps, now corrected:
+
+- **Competing owners across worktrees.** The owner lock lived in the recovery directory and the record key
+  used the URL's host spelling. Two configs with different `flagRecoveryDirectory` values, different OS
+  users or hosts, or `localhost` vs `127.0.0.1`, could each own the flag. Compare-and-set prevented silent
+  overwrites, but both runs could change the flag and fail each other. Now a Postgres session advisory lock in
+  the fixture database excludes every other client. Loopback spellings bind one target. An owner recorded
+  on another host is never assumed dead.
+- **Crash between change and confirmation.** An unconfirmed last intent matched any row with the intended
+  value, so another writer's identical value, written after a crash, was treated as this run's and
+  overwritten on reconcile. Each intent now records the exact `updatedAt` the run writes, and only that row is
+  this run's (record schema 2).
+- **Pre-sign check.** An unreadable directory lock passed it, the audience was not compared, and database-wide
+  ownership was not checked. All three now block signing.
+- **Evidence compatibility.** Exact commit and tree binding already prevents an older pass from certifying a
+  newer commit. But the signed report recorded nothing about the flag, so the verifier could not tell whether
+  the check ran, and the new required coverage did not change the policy digest. This went against the
+  project's rule that a coverage change needs a new digest. Policy version 3 adds four signed fixture-flag
+  observations: before the voice groups, after Personal, after organization, and before signing. They include
+  the `updatedAt` equalities that prove nothing wrote the global flag during Personal or after the matrix
+  restored it. Version 2 evidence is rejected with an explicit message. Production needs the documented
+  one-time verifier advance.
+- **Baseline.** It now includes `audience`. The README gives a migration derived from the fixture contract
+  (`{hidden:false, enabled:true, disabled:false, audience:SELECTED_USERS}`), not from the current row and not
+  from the application default.
+
+Remaining limits: a raw SQL writer that leaves `updatedAt` unchanged and restores an identical value is
+undetectable, and a dropped lock connection ends exclusion for that run (compare-and-set still protects).

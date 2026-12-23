@@ -2,7 +2,7 @@
 // store, with trivial node children as scenarios, so tests can SIGTERM/SIGKILL a real process at any point.
 // Optional crash points SIGKILL this process at a protocol boundary. Synthetic resources only.
 import { beginFlagRun, newOwner, prismaFlagStore } from '../flag-recovery.mjs';
-import { runMatrix, startChild } from '../voice-matrix.mjs';
+import { runMatrix, singleConnection, startChild } from '../voice-matrix.mjs';
 import { fileFlagStore } from './flag-store-fixture.mjs';
 
 const cfg = JSON.parse(process.argv[2]);
@@ -10,7 +10,7 @@ const emit = event => process.stdout.write(JSON.stringify(event) + '\n');
 let db = null, store;
 if (cfg.prismaUrl) {
   const { PrismaClient } = await import('@prisma/client');
-  db = new PrismaClient({ datasourceUrl: cfg.prismaUrl }); store = prismaFlagStore(db);
+  db = new PrismaClient({ datasourceUrl: cfg.prismaUrl }); store = prismaFlagStore(db, { openSession: () => new PrismaClient({ datasourceUrl: singleConnection(cfg.prismaUrl) }) });
 } else {
   const n = cfg.failCasAt ?? -1;
   store = fileFlagStore(cfg.store, { failCas: (i, next) => i === n || (cfg.failRestore && ['hidden', 'enabled', 'disabled'].every(k => next[k] === cfg.baseline[k])) });

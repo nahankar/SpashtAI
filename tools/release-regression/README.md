@@ -68,25 +68,39 @@ restricted runtime role.
 
 ### Fixture-flag recovery
 
-Configure `voice.fixtureFlagBaseline` (`hidden`, `enabled`, `disabled` booleans): the value the flag must have
-whenever no run owns it. Optionally set `voice.flagRecoveryDirectory`. The default is
+Configure `voice.fixtureFlagBaseline` (`hidden`, `enabled`, `disabled` booleans and `audience`): the value the
+flag must have whenever no run owns it. Derive it from the fixture contract, not from the database (see
+*Migrating a private configuration* below). Optionally set `voice.flagRecoveryDirectory`. The default is
 `~/.spashtai-private/voice-flag-recovery`, a private directory (mode 700) that only this user may own. The
-runner refuses a configuration without a baseline.
+runner refuses a configuration without a complete baseline.
 
 `flag-recovery.mjs` makes every flag change durable and recoverable:
 
-- **One owner.** One owner per fixture database, workspace and flag, through an atomic lock. A live owner is
-  never displaced. A dead owner's lock (its pid and start time no longer match) is taken over.
+- **One owner per fixture database.** Two locks are taken. The recovery directory's atomic owner lock
+  serializes its record file; a dead owner's lock (pid and start time no longer match, on this host) is taken
+  over, and an owner recorded on another host is never assumed dead. A **Postgres session advisory lock in the
+  fixture database** excludes owners from every other checkout, recovery directory, OS user or host targeting
+  that database; it ends with its owner's connection, including after `SIGKILL`. `localhost`, `127.0.0.1` and
+  `::1` bind the same records.
 - **Reconcile first.** An unresolved record is reconciled before a new run reads the original. Then the
   current value must equal the configured baseline, so a leftover value is never adopted as the original.
-  That includes a value left by a run killed before this protection existed.
-- **Write ahead.** The original, and each intended value, are written to a private, fsynced, checksummed record
-  **before** the change. The change itself is a compare-and-set on the observed values and `updatedAt`.
-  Restoration is also a compare-and-set, is read back and verified, and only then is the record deleted.
-- **Intervening changes fail closed.** A value or `updatedAt` this run did not write is an intervening change.
-  It is never overwritten; the record is kept and the error says how to resolve it. Records are bound to
-  host, port, database and workspace id, with no credentials. A corrupt, tampered or misplaced record, an
-  unsafe directory, or an unreadable database also fails closed, with nothing changed.
+  That includes a value left by a run killed before this protection existed, or by a run whose record is in
+  a different recovery directory.
+- **Write ahead.** The original, and each intended value **with the exact `updatedAt` the run will write**, are
+  written to a private, fsynced, checksummed record before the change. The change is a compare-and-set on the
+  observed values, audience and `updatedAt` that writes that planned `updatedAt`. Restoration is also a
+  compare-and-set, is read back and verified, and only then is the record deleted.
+- **Intervening changes fail closed.** A row whose value or `updatedAt` this run did not write is someone
+  else's, even when the value is identical (a change away and back, or another writer setting the very value
+  this run intended just before a crash). It is never overwritten; the record is kept and the error says how
+  to resolve it. If someone else has already put the original value back, the record is cleared without
+  rewriting their row. Records are bound to host, port, database and workspace id, with no credentials. A
+  corrupt, tampered or misplaced record, an unsafe directory, or an unreadable database fails closed.
+
+Limits: detection relies on `updatedAt` advancing on every write, as Prisma does. A raw SQL writer that
+leaves `updatedAt` unchanged and restores an identical value cannot be detected. If the database connection
+holding the advisory lock drops mid-run, exclusion lapses for the rest of that run; the compare-and-set chain
+still refuses to overwrite anything it did not write.
 
 When restoration happens:
 
@@ -94,19 +108,51 @@ When restoration happens:
 | --- | --- |
 | Completion, scenario failure, scenario timeout | Immediately, before the matrix exits |
 | `SIGTERM`/`SIGINT`/`SIGHUP` (including the runner's stage-timeout `SIGTERM` to the process group) | Before exit. The scenario child is stopped within 5 s, inside the runner's 10 s escalation window |
-| `SIGKILL`, a crash, power loss or reboot | **Not immediately.** At the next reconciliation: the canonical runner after a failed organization stage, the runner before the next voice groups, the next matrix start, or `--recovery reconcile` |
-| Intervening change, unverifiable restore, corrupt record or unreachable database | Never automatically. **Operator action** is required, and the record stays until then |
+| `SIGKILL`, a crash, power loss or reboot | **Not immediately.** At the next reconciliation: the canonical runner after a failed organization stage, the runner before the next voice groups, the next matrix start, or `--recovery reconcile` (from the same recovery directory) |
+| Intervening change, unverifiable restore, corrupt record, unreachable database, a leftover with no record in this directory | Never automatically. **Operator action** is required, and any record stays until then |
 
-The canonical runner checks independently of the matrix:
+The canonical runner checks independently of the matrix. Each check requires a private, readable recovery
+directory with no unresolved or corrupt record, no owner (an unreadable lock counts as an owner, and the
+database-wide lock must be free), and the flag at the baseline:
 
-- It reconciles and requires a settled flag (no record, no live owner, the baseline value) before the voice
-  groups.
-- It requires the same before `voice-organization` can pass.
-- It requires it again before signing, ahead of the final production-role proof, so that proof's 120 s
-  window is unchanged.
+- `before-voice`, after reconciling a dead owner's record;
+- `after-voice-personal`, which must also show the same `updatedAt` as `before-voice`: the Personal group
+  depends on the global flag, so nothing may write it then;
+- `after-voice-organization`, before that stage can pass;
+- `before-signing`, ahead of the final production-role proof (its 120 s window is unchanged), which must show
+  the same `updatedAt` as `after-voice-organization`.
 
-An unresolved record therefore blocks the release; no pass is signed. The signed report format, policy,
-stages, scenarios and verification are unchanged.
+These four observations are **signed evidence** under policy version 3. The verifier requires all four, in
+order, inside the run, at one value, with both `updatedAt` equalities. A report without them, including any
+policy version 2 report, is rejected with an explicit message. Anything unresolved blocks signing.
+
+#### Migrating a private configuration
+
+Do this for every private release config before its first run at this version. Nothing here changes a flag.
+
+1. **Derive the baseline from the fixture contract, not the database.** The required Personal matrix needs
+   the automatic learner in automatic Interview and the manual learner in manual Interview on the same global
+   row. `conversationAccess` (`apps/server/src/interviews/practice/access.ts`) returns false when the row is
+   hidden or disabled, and true for everyone when the audience is `EVERYONE`. So Personal can only pass with
+   `hidden: false`, `disabled: false` and `audience: "SELECTED_USERS"`, with `interview_conversation` granted
+   to the automatic learner only (the provisioning contract in `tools/voice-test-candidate/README.md`).
+   `enabled` is kept equal to `!hidden && !disabled` (admin route `apps/server/src/routes/admin/feature-flags.ts`,
+   seeding in `apps/server/src/lib/featureFlags.ts`), so it is `true`.
+   The baseline is therefore
+   `{ "hidden": false, "enabled": true, "disabled": false, "audience": "SELECTED_USERS" }`.
+   Do **not** use the migration or application default (`hidden: true, disabled: true`): that is production's
+   pilot-off default, and it fails every automatic Personal scenario.
+2. Add it as `voice.fixtureFlagBaseline` in the private config. Keep `voice.flagRecoveryDirectory` the same
+   for every config that targets one fixture database (or leave it unset for the default), so a record left
+   by one run is reconciled by the next.
+3. Read-only check: `--recovery status` (below) prints any pending record, the current row, whether another
+   client owns it, the baseline and `atBaseline`. Run it with each recovery directory that has ever been
+   configured for that fixture.
+4. If `atBaseline` is false and no record is pending, the row was left changed without a record (for example
+   by a run killed before this protection existed). Confirm no voice run is active, inspect the row, and have
+   the fixture owner set it to the baseline in the fixture database (for example the admin feature-flag page of
+   the isolated fixture stack). The tooling never adopts the current value.
+5. If a record is pending, use `--recovery reconcile`, or `resolve` after inspection.
 
 Operator commands, all bound to the private config's fixture:
 
@@ -156,9 +202,10 @@ migrating or restarting the application, and provision the public trust key. Thi
 leaving the currently running application intact. The next application deployment must carry its own pass.
 Older checkouts without this script must not be used to deploy.
 
-### Advancing the trusted server from policy version 1 to version 2
+### Advancing the trusted server to a new policy version (1 to 2, 2 to 3)
 
-The old verifier correctly rejects a new policy digest. After the complete new-policy run passes, fetch
+The old verifier correctly rejects a new policy digest. Version 3 (signed fixture-flag recovery evidence) needs
+this same one-time procedure: the server's version 2 verifier refuses a version 3 pass, and nothing may weaken it. After the complete new-policy run passes, fetch
 the exact tested main commit on EC2 without changing its checkout. Extract **only** its `verify.mjs`,
 `gate.mjs`, `policy.mjs` and `production-role.mjs` into a private temporary verification directory using
 `git show FULL_SHA:path`; never accept a key or verifier from the report itself. Run that exact-commit

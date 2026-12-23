@@ -1,14 +1,18 @@
 // Durable recovery for the global fixture flag that the organization voice matrix changes between scenarios.
 //
-// Write-ahead protocol, one owner at a time per (fixture database, workspace, flag):
-//   1. Take an exclusive owner lock (atomic create; a dead owner's lock is taken over, a live one refuses).
+// Write-ahead protocol, one owner at a time per (fixture database, flag):
+//   1. Take two exclusive locks: the private recovery directory's owner lock (serializes its record file), and
+//      the fixture store's own ownership lock (a Postgres session advisory lock in the fixture database), which
+//      excludes owners in every other checkout, recovery directory, OS user or host that targets the same
+//      database. A dead owner's directory lock is taken over; its advisory lock ended with its connection.
 //   2. Reconcile any unresolved record left by a killed or crashed owner BEFORE reading the original.
 //   3. Read the original, check it against the configured fixture baseline, and durably record it.
-//   4. Before every change, durably record the intended value; then compare-and-set; then record the
-//      resulting updatedAt (confirmation).
+//   4. Before every change, durably record the intended value AND the exact updatedAt this run will write;
+//      then compare-and-set (values, audience and updatedAt) writing that updatedAt; then record the confirmation.
 //   5. Restore by compare-and-set, read back and verify, and only then delete the record.
 // A crash at any boundary leaves a record from which the next owner (matrix, runner or operator command) can
-// tell exactly which values this run may have written. Anything else is an intervening change and fails closed.
+// tell exactly which rows this run may have written: a row carrying a recorded value with a different
+// updatedAt was written by someone else, even if the value is identical. Anything unexplained fails closed.
 // Recovery after SIGKILL, a crash or a restart is eventual: it happens at the next reconciliation, not instantly.
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -18,7 +22,8 @@ import path from 'node:path';
 
 export const FLAG = 'interview_conversation';
 export const MUTABLE = Object.freeze(['hidden', 'enabled', 'disabled']);
-const SCHEMA = 1;
+export const AUDIENCES = Object.freeze(['EVERYONE', 'SELECTED_USERS']);
+const SCHEMA = 2;   // 2: every write records its planned updatedAt
 
 export class RecoveryError extends Error {
   constructor(code, message, detail = {}) { super(message); this.name = 'RecoveryError'; this.code = code; this.detail = detail; }
@@ -27,7 +32,13 @@ export const defaultRecoveryDirectory = () => path.join(os.homedir(), '.spashtai
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const values = v => Object.fromEntries(MUTABLE.map(k => [k, v[k]]));
 const sameValues = (a, b) => MUTABLE.every(k => a?.[k] === b?.[k]);
-const show = v => v?.present === false ? 'absent' : MUTABLE.map(k => `${k}=${v?.[k]}`).join(' ');
+const show = v => v?.present === false ? 'absent' : [...MUTABLE.map(k => `${k}=${v?.[k]}`), ...(v?.audience ? [`audience=${v.audience}`] : [])].join(' ');
+/** The configured fixture baseline: hidden, enabled and disabled booleans and the audience. */
+export const validBaseline = b => !!b && MUTABLE.every(k => typeof b[k] === 'boolean') && AUDIENCES.includes(b.audience);
+const atBaseline = (v, b) => !!v?.present && sameValues(v, b) && v.audience === b.audience;
+/** A unique updatedAt for this run's next write: strictly after the row's current one (millisecond precision,
+ *  like the column). Recording it before the write lets recovery tell this run's write from anyone else's. */
+export const nextStamp = previous => new Date(Math.max(Date.now(), Date.parse(previous || 0) + 1)).toISOString();
 
 // ---------- process identity (owner liveness) ----------
 export function processBirth(pid) {
@@ -39,19 +50,23 @@ export function newOwner(label = 'voice-matrix', extra = {}) {
   if (!birth) throw new RecoveryError('owner-unverifiable', 'Cannot identify this process; refusing to change the fixture flag');
   return { runId: randomUUID(), pid: process.pid, birth, host: os.hostname(), label: String(label).slice(0, 80), ...extra, startedAt: new Date().toISOString() };
 }
-/** 'alive' | 'dead' | 'unknown'. Unknown (unreadable lock) is treated as alive: never take it over.
- *  Liveness is the pid plus its start time (pid reuse is detected). The host name is diagnostic only. */
+/** 'alive' | 'dead' | 'unknown'. Unknown (unreadable lock, or an owner on another host whose process this
+ *  host cannot inspect) is treated as alive: never take it over. Liveness is the pid plus its start time. */
 export function ownerState(owner) {
   if (!owner || !Number.isInteger(owner.pid) || typeof owner.birth !== 'string') return 'unknown';
+  if (owner.host !== os.hostname()) return 'unknown';
   const birth = processBirth(owner.pid);
   return birth === owner.birth ? 'alive' : 'dead';
 }
 
 // ---------- target binding (no credentials) ----------
+// Loopback spellings name the same server, so they bind to the same record and lock.
+const LOOPBACK = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+export const normalHost = host => LOOPBACK.has(String(host).toLowerCase()) ? 'loopback' : String(host).toLowerCase();
 export function targetIdentity(databaseUrl, workspace) {
   const u = new URL(databaseUrl);
   if (!workspace?.id || !workspace?.slug) throw new RecoveryError('target-unverifiable', 'Fixture workspace identity is unavailable; cannot bind recovery to a target');
-  return { host: u.hostname, port: u.port || '5432', database: decodeURIComponent(u.pathname.slice(1)), workspaceId: String(workspace.id), workspaceSlug: String(workspace.slug), flag: FLAG };
+  return { host: normalHost(u.hostname), port: u.port || '5432', database: decodeURIComponent(u.pathname.slice(1)), workspaceId: String(workspace.id), workspaceSlug: String(workspace.slug), flag: FLAG };
 }
 export const targetKey = t => sha256(JSON.stringify([t.host, t.port, t.database, t.workspaceId, t.flag])).slice(0, 32);
 const sameTarget = (a, b) => ['host', 'port', 'database', 'workspaceId', 'flag'].every(k => a?.[k] === b?.[k]);
@@ -91,7 +106,7 @@ export function readRecord(dir, target) {
   try { record = JSON.parse(text); } catch { record = null; }
   const { digest, ...body } = record || {};
   if (!record || record.schema !== SCHEMA || digest !== sha256(JSON.stringify(body)) || !Array.isArray(record.writes) ||
-      !record.original || typeof record.recordId !== 'string') {
+      !record.original || typeof record.recordId !== 'string' || record.writes.some(w => typeof w?.plannedUpdatedAt !== 'string')) {
     throw new RecoveryError('record-corrupt', `Recovery record ${file} is corrupt or unreadable. The fixture flag may still be changed. Nothing was modified. ` +
       'Inspect the flag in the fixture database, set it to the configured fixture baseline yourself if needed, then remove this record file', { file });
   }
@@ -135,6 +150,22 @@ export function acquireLock(dir, target, owner) {
 export function releaseLock(lock) {
   try { const holder = JSON.parse(fs.readFileSync(lock.file, 'utf8')); if (holder.runId === lock.owner.runId) { fs.rmSync(lock.file); fsyncDir(path.dirname(lock.file)); } } catch {}
 }
+/** Both locks, directory first. The store lock is what excludes owners that use another recovery directory. */
+async function own(dir, target, store, owner) {
+  if (typeof store?.acquireOwnership !== 'function' || typeof store?.ownershipFree !== 'function') {
+    throw new RecoveryError('target-unverifiable', 'The fixture store cannot provide database-wide ownership; nothing was changed');
+  }
+  const lock = acquireLock(dir, target, owner);
+  let held;
+  try { held = await store.acquireOwnership(owner); }
+  catch (error) { releaseLock(lock); throw new RecoveryError('target-unverifiable', `Cannot take database-wide ownership of ${FLAG} (${error.message}); nothing was changed`); }
+  if (!held) {
+    releaseLock(lock);
+    throw new RecoveryError('concurrent-owner', `Another run owns ${FLAG} in this fixture database (possibly from another checkout, recovery directory or host). ` +
+      'Nothing was changed. Wait for it to finish');
+  }
+  return { lock, held, release: async () => { try { await held.release(); } finally { releaseLock(lock); } } };
+}
 
 // ---------- reconciliation ----------
 /** Classifies the live flag against an unresolved record. Never guesses: anything unexplained is 'intervened'. */
@@ -146,10 +177,10 @@ export function classify(record, current) {
   for (let i = last; i >= 0; i--) {
     const w = writes[i];
     if (!sameValues(w.values, current)) continue;
-    // A confirmed write must still carry the updatedAt we observed; otherwise someone wrote after us.
-    if (w.confirmedUpdatedAt && w.confirmedUpdatedAt !== current.updatedAt) return { kind: 'intervened', why: 'it was written again after this run (updatedAt differs)' };
-    // An unconfirmed intent is acceptable only as the latest write (crash between compare-and-set and confirmation),
-    // or when the next intent was never applied (the value stayed at this confirmed write).
+    // Our write carries the exact updatedAt recorded before it was made. Any other updatedAt with the same value
+    // is someone else's write (including a change away and back), so it is never overwritten.
+    if ((w.confirmedUpdatedAt ?? w.plannedUpdatedAt) !== current.updatedAt) return { kind: 'intervened', why: 'it was written by someone else (updatedAt differs from this run\'s write)' };
+    // An unconfirmed intent can only be the latest write (crash between compare-and-set and confirmation).
     if (!w.confirmedUpdatedAt && i !== last) return { kind: 'intervened', why: 'it matches an earlier unconfirmed write' };
     return { kind: 'ours', write: i };
   }
@@ -171,7 +202,7 @@ async function restoreLocked({ store, dir, record, hooks = {} }) {
   }
   if (verdict.kind === 'ours') {
     let swapped;
-    try { swapped = await store.cas(current, record.original); }
+    try { swapped = await store.cas(current, record.original, nextStamp(current.updatedAt)); }
     catch { throw new RecoveryError('restore-failed', `Restoring ${FLAG} failed; the record is kept and the next start retries. ${resolveHint(record, file)}`, { record }); }
     if (!swapped) throw new RecoveryError('intervening-change', `${FLAG} changed while it was being restored; it was not overwritten. ${resolveHint(record, file)}`, { record });
     await hooks.afterRestoreSet?.();
@@ -187,51 +218,53 @@ async function restoreLocked({ store, dir, record, hooks = {} }) {
 
 /** Reconciles an unresolved record for this target. Returns 'none', 'restored' or 'already-restored'. */
 export async function reconcileFlag({ store, dir, target, owner = newOwner('reconcile') }) {
-  const lock = acquireLock(dir, target, owner);
+  const owned = await own(dir, target, store, owner);
   try { const record = readRecord(dir, target); return record ? await restoreLocked({ store, dir, record }) : 'none'; }
-  finally { releaseLock(lock); }
+  finally { await owned.release(); }
 }
 
 // ---------- one owner's run ----------
 export async function beginFlagRun({ store, dir, target, baseline, owner = newOwner() }) {
-  const lock = acquireLock(dir, target, owner);
+  const owned = await own(dir, target, store, owner);
   try {
     const recovered = await (async () => { const r = readRecord(dir, target); return r ? restoreLocked({ store, dir, record: r }) : 'none'; })();
     let current;
     try { current = await store.read(); } catch { throw new RecoveryError('target-unverifiable', `Cannot read ${FLAG} from the fixture database; nothing was changed`); }
     if (!current.present) throw new RecoveryError('flag-missing', `${FLAG} does not exist in the fixture database. The matrix never creates it; provision the fixture first. Nothing was changed`);
-    if (!baseline || !MUTABLE.every(k => typeof baseline[k] === 'boolean')) throw new RecoveryError('baseline-missing', 'Configure voice.fixtureFlagBaseline {hidden, enabled, disabled} in the private config');
-    if (!sameValues(current, baseline)) {
-      throw new RecoveryError('baseline-mismatch', `${FLAG} is ${show(current)} but the configured fixture baseline is ${show(baseline)}, and no recovery record explains it ` +
-        '(for example a run killed before durable recovery existed, or a manual change). It is never adopted as the original. Nothing was changed. ' +
-        'Inspect the fixture database and set the flag to the baseline (or correct the baseline), then retry', { current });
-    }
+    if (!validBaseline(baseline)) throw new RecoveryError('baseline-missing', 'Configure voice.fixtureFlagBaseline {hidden, enabled, disabled, audience} in the private config (see the README migration)');
+    if (!atBaseline(current, baseline)) throw baselineMismatch(current, baseline, dir);
     const record = { schema: SCHEMA, recordId: randomUUID(), target, owner, createdAt: new Date().toISOString(),
       original: { present: true, ...values(current), audience: current.audience, updatedAt: current.updatedAt }, writes: [] };
     saveRecord(dir, record);
-    return new FlagRun({ store, dir, lock, record, recovered });
-  } catch (error) { releaseLock(lock); throw error; }
+    return new FlagRun({ store, dir, owned, record, recovered });
+  } catch (error) { await owned.release(); throw error; }
 }
+const baselineMismatch = (current, baseline, dir) => new RecoveryError('baseline-mismatch',
+  `${FLAG} is ${show(current)} but the configured fixture baseline is ${show(baseline)}, and no recovery record in ${dir} explains it ` +
+  '(for example a run killed before durable recovery existed, a run that used a different recovery directory, or a manual change). ' +
+  'It is never adopted as the original. Nothing was changed. Check every recovery directory configured for this fixture with ' +
+  '--recovery status, then inspect the fixture database and set the flag to the baseline (or correct the baseline), and retry', { current });
 
 export class FlagRun {
-  constructor({ store, dir, lock, record, recovered, hooks = {} }) { Object.assign(this, { store, dir, lock, record, recovered, hooks, closed: false }); }
+  constructor({ store, dir, owned, record, recovered, hooks = {} }) { Object.assign(this, { store, dir, owned, record, recovered, hooks, closed: false }); }
   /** Durably records the intent, compare-and-sets, then records the confirmation. */
   async apply(next) {
     if (this.closed) throw Error('Flag run already closed');
     const { record } = this, last = record.writes.at(-1);
     const expected = await this.store.read();
-    const allowed = last ? sameValues(expected, last.values) && expected.updatedAt === last.confirmedUpdatedAt : sameValues(expected, record.original) && expected.updatedAt === record.original.updatedAt;
+    const allowed = last ? sameValues(expected, last.values) && last.confirmedUpdatedAt && expected.updatedAt === last.confirmedUpdatedAt : sameValues(expected, record.original) && expected.updatedAt === record.original.updatedAt;
     if (!expected.present || !allowed || expected.audience !== record.original.audience) {
       throw new RecoveryError('intervening-change', `${FLAG} changed outside this run before a scenario (${show(expected)}); not overwriting it`, { current: expected });
     }
-    record.writes.push({ values: values(next), intendedAt: new Date().toISOString(), confirmedUpdatedAt: null });
+    const plannedUpdatedAt = nextStamp(expected.updatedAt);
+    record.writes.push({ values: values(next), intendedAt: new Date().toISOString(), plannedUpdatedAt, confirmedUpdatedAt: null });
     saveRecord(this.dir, record);
     await this.hooks.afterIntent?.();
-    const swapped = await this.store.cas(expected, next);
+    const swapped = await this.store.cas(expected, next, plannedUpdatedAt);
     if (!swapped) throw new RecoveryError('intervening-change', `${FLAG} changed during the update; not overwriting it`);
     await this.hooks.afterSet?.();
     const after = await this.store.read();
-    if (!sameValues(after, next)) throw new RecoveryError('intervening-change', `${FLAG} did not hold the value just set (${show(after)})`);
+    if (!sameValues(after, next) || after.updatedAt !== plannedUpdatedAt) throw new RecoveryError('intervening-change', `${FLAG} did not hold the value just set (${show(after)})`);
     record.writes.at(-1).confirmedUpdatedAt = after.updatedAt;
     saveRecord(this.dir, record);
   }
@@ -239,27 +272,37 @@ export class FlagRun {
   async restore() {
     if (this.closed) return 'closed';
     try { await this.hooks.beforeRestore?.(); return await restoreLocked({ store: this.store, dir: this.dir, record: this.record, hooks: this.hooks }); }
-    finally { this.closed = true; releaseLock(this.lock); }
+    finally { this.closed = true; await this.owned.release(); }
   }
 }
 
 // ---------- runner checks and operator resolution ----------
-/** Read-only pre-sign check: no unresolved record and no live owner, and the flag equals the fixture baseline. */
+/** Read-only pre-sign check: a readable, private recovery directory with no unresolved or corrupt record, no
+ *  owner anywhere (directory lock or database-wide ownership), and the flag at the fixture baseline. Returns the
+ *  observed row for signed evidence. Anything it cannot establish throws. */
 export async function assertFlagSettled({ store, dir, target, baseline }) {
+  if (!validBaseline(baseline)) throw new RecoveryError('baseline-missing', 'Configure voice.fixtureFlagBaseline {hidden, enabled, disabled, audience}');
   storage(dir);
-  const record = readRecord(dir, target);
+  const record = readRecord(dir, target);   // a corrupt or misplaced record throws
   if (record) throw new RecoveryError('recovery-pending', `Unresolved fixture-flag recovery record ${record.recordId} exists; no release may be signed until it is reconciled`, { record });
-  let holder = null; try { holder = JSON.parse(fs.readFileSync(lockFile(dir, target), 'utf8')); } catch {}
-  if (holder && ownerState(holder) !== 'dead') throw new RecoveryError('concurrent-owner', `Run ${holder.runId} (pid ${holder.pid}) still owns ${FLAG}; no release may be signed while it can change the flag`);
+  let text = null;
+  try { text = fs.readFileSync(lockFile(dir, target), 'utf8'); }
+  catch (error) { if (error.code !== 'ENOENT') throw new RecoveryError('storage-unavailable', `Cannot read recovery lock (${error.code}); no release may be signed`); }
+  if (text !== null) {
+    let holder = null; try { holder = JSON.parse(text); } catch {}
+    if (ownerState(holder) !== 'dead') throw new RecoveryError('concurrent-owner', `Run ${holder?.runId ?? 'unknown'} (pid ${holder?.pid ?? '?'}) may still own ${FLAG}; no release may be signed while it can change the flag`);
+  }
+  let free; try { free = await store.ownershipFree(); } catch { throw new RecoveryError('target-unverifiable', `Cannot check database-wide ownership of ${FLAG}; no release may be signed`); }
+  if (!free) throw new RecoveryError('concurrent-owner', `Another run owns ${FLAG} in this fixture database; no release may be signed while it can change the flag`);
   let current; try { current = await store.read(); } catch { throw new RecoveryError('target-unverifiable', `Cannot read ${FLAG} to verify restoration`); }
-  if (!current.present || !sameValues(current, baseline)) throw new RecoveryError('baseline-mismatch', `${FLAG} is ${show(current)}, not the fixture baseline ${show(baseline)}; no release may be signed`);
-  return { flag: FLAG, ...values(current) };
+  if (!atBaseline(current, baseline)) throw new RecoveryError('baseline-mismatch', `${FLAG} is ${show(current)}, not the fixture baseline ${show(baseline)}; no release may be signed`);
+  return { flag: FLAG, ...values(current), audience: current.audience, updatedAt: current.updatedAt };
 }
 
 /** Explicit operator resolution of a record that reconciliation refused. Requires the record id. */
 export async function resolveRecovery({ store, dir, target, recordId, action, owner = newOwner('operator-resolve') }) {
   if (!['restore-original', 'keep-current'].includes(action)) throw Error('Use --action restore-original or keep-current');
-  const lock = acquireLock(dir, target, owner);
+  const owned = await own(dir, target, store, owner);
   try {
     const record = readRecord(dir, target);
     if (!record) return 'none';
@@ -267,24 +310,64 @@ export async function resolveRecovery({ store, dir, target, recordId, action, ow
     if (action === 'keep-current') { clearRecord(dir, record); return 'cleared; current value kept by operator decision'; }
     const current = await store.read();
     if (!current.present) throw new RecoveryError('flag-missing', `${FLAG} no longer exists; recreate the fixture, then resolve with keep-current`);
-    if (!(await store.cas(current, record.original))) throw new RecoveryError('intervening-change', `${FLAG} changed during resolution; retry`);
+    if (!(await store.cas(current, record.original, nextStamp(current.updatedAt)))) throw new RecoveryError('intervening-change', `${FLAG} changed during resolution; retry`);
     const after = await store.read();
     if (!sameValues(after, record.original)) throw new RecoveryError('restore-unverified', `Restoration could not be verified (now ${show(after)})`);
     clearRecord(dir, record); return 'restored to the recorded original by operator decision';
-  } finally { releaseLock(lock); }
+  } finally { await owned.release(); }
+}
+
+/** Read-only status for operators and migration: pending record, current row and the configured baseline. */
+export async function recoveryStatus({ store, dir, target, baseline }) {
+  storage(dir);
+  let record = null, recordError = null;
+  try { record = readRecord(dir, target); } catch (error) { recordError = { code: error.code, message: error.message }; }
+  let current = null; try { current = await store.read(); } catch {}
+  let ownedElsewhere = null; try { ownedElsewhere = !(await store.ownershipFree()); } catch {}
+  return {
+    recoveryDirectory: dir, pending: !!record, recordError,
+    ...(record ? { recordId: record.recordId, owner: { runId: record.owner.runId, pid: record.owner.pid, host: record.owner.host, label: record.owner.label },
+      createdAt: record.createdAt, writes: record.writes.length, original: show(record.original) } : {}),
+    flag: current ? show(current) : 'unreadable', updatedAt: current?.updatedAt ?? null, ownedElsewhere,
+    baseline: validBaseline(baseline) ? show(baseline) : 'missing or invalid', atBaseline: validBaseline(baseline) && atBaseline(current, baseline),
+  };
 }
 
 // ---------- Prisma-backed store (the real fixture database) ----------
-export function prismaFlagStore(db) {
+// Advisory-lock key for this flag. Advisory locks are scoped to one database, so every client of the fixture
+// database (any checkout, recovery directory, OS user or host) contends for the same lock.
+const LOCK_KEY = [0x5350_4149, Number.parseInt(sha256(`spashtai:fixture-flag:${FLAG}`).slice(0, 7), 16)];
+/** db: the fixture PrismaClient. openSession(): a NEW single-connection client to the same database, used to
+ *  hold the session advisory lock; the server releases it when that connection ends, including after SIGKILL. */
+export function prismaFlagStore(db, { openSession } = {}) {
   const select = { hidden: true, enabled: true, disabled: true, audience: true, updatedAt: true };
+  const tryLock = async client => (await client.$queryRaw`SELECT pg_try_advisory_lock(${LOCK_KEY[0]}::int4, ${LOCK_KEY[1]}::int4) AS ok`)[0].ok === true;
+  const unlock = client => client.$queryRaw`SELECT pg_advisory_unlock(${LOCK_KEY[0]}::int4, ${LOCK_KEY[1]}::int4)`;
   return {
+    async acquireOwnership() {
+      if (!openSession) throw Error('no session factory');
+      const session = openSession();
+      try {
+        if (!(await tryLock(session))) { await session.$disconnect(); return null; }
+      } catch (error) { await session.$disconnect().catch(() => {}); throw error; }
+      return { release: async () => { try { await unlock(session); } finally { await session.$disconnect().catch(() => {}); } } };
+    },
+    async ownershipFree() {
+      if (!openSession) throw Error('no session factory');
+      const session = openSession();
+      try { const ok = await tryLock(session); if (ok) await unlock(session); return ok; }
+      finally { await session.$disconnect().catch(() => {}); }
+    },
     async read() {
       const r = await db.platformFeatureFlag.findUnique({ where: { feature: FLAG }, select });
       return r ? { present: true, ...values(r), audience: r.audience, updatedAt: r.updatedAt.toISOString() } : { present: false };
     },
-    // Compare-and-set on the observed values and updatedAt, so a concurrent operator change is never overwritten.
-    async cas(expected, next) {
-      const r = await db.platformFeatureFlag.updateMany({ where: { feature: FLAG, ...values(expected), audience: expected.audience, updatedAt: new Date(expected.updatedAt) }, data: values(next) });
+    // Compare-and-set on the observed values, audience and updatedAt, so a concurrent operator change is never
+    // overwritten. It writes the caller's planned updatedAt (recorded beforehand) instead of the clock's.
+    async cas(expected, next, updatedAt) {
+      if (typeof updatedAt !== 'string') throw Error('cas needs the planned updatedAt');
+      const r = await db.platformFeatureFlag.updateMany({ where: { feature: FLAG, ...values(expected), audience: expected.audience, updatedAt: new Date(expected.updatedAt) },
+        data: { ...values(next), updatedAt: new Date(updatedAt) } });
       return r.count === 1;
     },
   };

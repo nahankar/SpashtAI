@@ -68,8 +68,9 @@ export function validateVoice(report, { commit, root, workspace, target, scenari
 }
 export function validatePayload(p, commit, now = Date.now()) {
   requireCommit(commit);
-  if (p.schema !== 1 || p.commit !== commit || p.policyDigest !== policyDigest || !/^[a-f0-9]{40}$/.test(p.tree ?? ''))
-    throw Error('Release report belongs to a different commit or required policy');
+  if (p.schema !== 1 || p.commit !== commit || !/^[a-f0-9]{40}$/.test(p.tree ?? '')) throw Error('Release report belongs to a different commit');
+  if (p.policyDigest !== policyDigest) throw Error(`Release report was produced under a different required policy (this commit requires v${policy.version}, ` +
+    'including signed fixture-flag recovery evidence). Earlier evidence is never accepted: rerun the complete suite');
   const start = Date.parse(p.startedAt), end = Date.parse(p.finishedAt);
   if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || end > now + 60_000 || now - start > policy.maxAgeHours * 3_600_000)
     throw Error('Release report is stale or has invalid timestamps');
@@ -90,7 +91,27 @@ export function validatePayload(p, commit, now = Date.now()) {
           policy.scenarios.some(s => !cases.some(c => c.scenario === s && c.passed > 0))) throw Error(`Incomplete voice matrix: ${id}`);
     }
   }
+  validateFixtureFlagEvidence(p.fixtureFlag, start, end);
   return p;
+}
+const FLAG_FIELDS = ['hidden', 'enabled', 'disabled', 'audience'];
+function validateFixtureFlagEvidence(checks, start, end) {
+  const phases = policy.fixtureFlagChecks;
+  if (!Array.isArray(checks) || checks.length !== phases.length || checks.some((c, i) => c?.phase !== phases[i]))
+    throw Error('Fixture-flag recovery evidence is missing or incomplete');
+  let previous = start;
+  for (const c of checks) {
+    const at = Date.parse(c.checkedAt);
+    if (!Number.isFinite(at) || at < previous || at > end || !Number.isFinite(Date.parse(c.updatedAt)) ||
+        !['hidden', 'enabled', 'disabled'].every(k => typeof c[k] === 'boolean') || !['EVERYONE', 'SELECTED_USERS'].includes(c.audience))
+      throw Error(`Fixture-flag evidence is invalid: ${c.phase}`);
+    previous = at;
+  }
+  // Every check saw the same (baseline) value; the runner compared it with the private baseline.
+  if (checks.some(c => FLAG_FIELDS.some(k => c[k] !== checks[0][k]))) throw Error('Fixture flag was not at one baseline value at every check');
+  const at = phase => checks.find(c => c.phase === phase);
+  if (at('before-voice').updatedAt !== at('after-voice-personal').updatedAt) throw Error('Fixture flag was written during the Personal voice group');
+  if (at('after-voice-organization').updatedAt !== at('before-signing').updatedAt) throw Error('Fixture flag was written after the organization matrix restored it');
 }
 export function signReport(payload, privatePem) {
   validatePayload(payload, payload.commit);

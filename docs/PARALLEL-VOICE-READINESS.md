@@ -17,7 +17,7 @@ Two machines would need a separate attestation design and its own approval.
 
 | Resource | Today (one stack for both groups) | Required per lane | Status |
 | --- | --- | --- | --- |
-| Fixture/app database and `interview_conversation` | One `voice.fixtureDatabaseUrl`. The flag is one global row that both groups' access checks read (`access.ts:59-62`) | Its own database, with its own flag row and baseline | Config change needed. **Recovery is ready:** records are bound to host, port, database and workspace, so lanes get separate records and locks automatically. Cross-lane interference is refused (tested) |
+| Fixture/app database and `interview_conversation` | One `voice.fixtureDatabaseUrl`. The flag is one global row that both groups' access checks read (`access.ts:59-62`) | Its own database, with its own flag row and baseline | Config change needed. **Recovery is ready:** records are bound to host, port, database and workspace, and ownership is a Postgres advisory lock in that database, so separate lane databases get separate records and locks automatically, while two lanes misconfigured onto one database are refused (tested). Each lane's v3 fixture-flag observations become per-lane signed evidence in v4 |
 | Flag recovery after termination | Fixed on this branch: durable records, reconciliation, pre-sign check | Per-lane reconcile and settle check before the voice phase, before each organization pass, and before signing | Implemented for one lane; extend to N lanes |
 | Web, API, LiveKit (+Redis, egress), agent | One `target`, `api` and `livekit`. One agent (`num_idle_processes=1`) per LiveKit, automatic dispatch | Its own ports and processes per lane. One agent per lane's LiveKit, so capacity is one session per lane, as in sequential mode | Config and stack change needed |
 | API recordings (`LOCAL_AUDIO_PATH`) | Per API process | Per lane, as a consequence of separate API processes | Follows from the stack split |
@@ -45,7 +45,7 @@ LiveKit and a dedicated STT container. This is an estimate, because RSS undercou
 **Not ready.** Swap is nearly full and thrashes during a single release. Most resident stacks belong to other
 sessions; ownership was mapped read-only, and none may be retired without their owners' confirmation.
 
-## 4. Required runner and configuration changes (policy v3; none implemented here)
+## 4. Required runner and configuration changes (policy v4; none implemented here. v3 is the fixture-flag evidence policy)
 
 1. **Lane config.** `voice.lanes.personal` and `voice.lanes.organization`, each with:
    - `target`, `api`, `livekit`;
@@ -55,8 +55,8 @@ sessions; ownership was mapped read-only, and none may be retired without their 
    The runner refuses lanes that share a database, port, LiveKit, log or recordings path. It also refuses
    lanes whose stacks it cannot verify as built from the release root (`validateVoice` per lane target).
 2. **Mode and timestamps.** The signed payload gains `voiceMode` (`sequential` | `parallel`) and per-stage
-   `startedAt`/`finishedAt`. This is a new policy version, so the digest changes. `gate.mjs` rejects v2 evidence
-   for v3 commits explicitly ("incompatible policy version"), never by silent pass. It checks:
+   `startedAt`/`finishedAt`. This is a new policy version, so the digest changes. `gate.mjs` rejects v3 evidence
+   for v4 commits explicitly ("incompatible policy version"), never by silent pass. It checks:
    - the initial production-role check finished before either voice stage started;
    - the final check started after both voice stages finished;
    - the final check is still within 120 s of `finishedAt`.
@@ -172,7 +172,7 @@ further run.
 ## 6. Blockers, in order
 
 1. Merge the flag-recovery fix and add `voice.fixtureFlagBaseline` to the private configs.
-2. Implement the lane config, runner concurrency, policy v3 and the admission gate, with synthetic tests.
+2. Implement the lane config, runner concurrency, policy v4 and the admission gate, with synthetic tests.
 3. Free headroom on this Mac (owner decision about other sessions' stacks), or provide one dedicated Mac.
 4. Capacity limits for Ollama and STT, and a provider quota check.
 5. Owner approval of the experiment and its spend.
