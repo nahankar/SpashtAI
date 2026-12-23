@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { assertClean, git, localEndpoint, policyDigest, sha256, signReport, validateVitest, validateVoice } from './gate.mjs';
 import { policy } from './policy.mjs';
+import { randomUUID } from 'node:crypto';
+import { validateProductionRoleEvidence } from './production-role.mjs';
 
 const root = realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..'));
 const json = file => JSON.parse(readFileSync(file, 'utf8'));
@@ -57,6 +59,12 @@ try {
   await stage('gate-tests', process.execPath, ['--test', '--test-reporter=tap', ...tests], root, text => {
     if (!/# tests [1-9]\d*/.test(text) || !/# fail 0\b/.test(text) || !/# skipped 0\b/.test(text) || !/# todo 0\b/.test(text)) throw Error('Gate tests incomplete');
   });
+  const roleCheck = async id => {
+    const nonce = randomUUID();
+    await stage(id, process.execPath, ['tools/release-regression/production-role.mjs', '--config', path.resolve(values.config), '--commit', commit, '--nonce', nonce], root,
+      text => ({ challenge: nonce, productionRole: validateProductionRoleEvidence(JSON.parse(text), { commit, nonce }) }), 2 * 60_000);
+  };
+  await roleCheck('production-role-permissions');
   await stage('server-build', npm, ['--workspace', 'apps/server', 'run', 'build']);
   await stage('web-typecheck', npm, ['--workspace', 'apps/web', 'run', 'typecheck']);
   await stage('web-build', npm, ['--workspace', 'apps/web', 'run', 'build']);
@@ -103,6 +111,7 @@ try {
       return { scenarios, evidenceDigest: digest, evidenceDirectory: evidence };
     }, 150 * 60_000);
   }
+  await roleCheck('production-role-permissions-final');
   unchanged(); report.finishedAt = new Date().toISOString(); report.outcome = 'passed';
   const signed = signReport(report, readFileSync(c.signingKey));
   save(path.join(out, 'report.json'), report); save(path.join(out, 'release-pass.json'), signed);

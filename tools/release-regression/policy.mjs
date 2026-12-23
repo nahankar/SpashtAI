@@ -1,9 +1,13 @@
 // Changing required coverage changes the signed policy digest and needs a new run.
 export const policy = Object.freeze({
-  version: 1,
+  version: 2,
   maxAgeHours: 24,
-  stages: ['gate-tests', 'server-build', 'web-typecheck', 'web-build', 'server-tests', 'web-tests',
-    'agent-tests', 'voice-tool-typecheck', 'voice-tool-tests', 'voice-personal', 'voice-organization'],
+  stages: ['gate-tests', 'production-role-permissions', 'server-build', 'web-typecheck', 'web-build', 'server-tests', 'web-tests',
+    'agent-tests', 'voice-tool-typecheck', 'voice-tool-tests', 'voice-personal', 'voice-organization', 'production-role-permissions-final'],
+  productionRole: Object.freeze({ host: '13.219.136.19', sshUser: 'ubuntu',
+    python: '/opt/spashtai/apps/agent/.venv/bin/python',
+    roleArn: 'arn:aws:iam::465532803842:role/SpashtAI-EC2-Role', instanceId: 'i-0ee888fefd3dbc4ad',
+    region: 'us-east-1', model: 'amazon.nova-lite-v1:0' }),
   scenarios: ['confident-interview', 'manual-interview', 'hesitant-interview', 'silence-interview', 'elevate-learner'],
   // These four provider fault cases require a separately hosted HTTP emulator.
   // Normal evaluation/feedback is required by the real voice scenarios.

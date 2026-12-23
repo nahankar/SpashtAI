@@ -45,6 +45,9 @@ verify_release() {
     esac
   done < <(git diff --name-only; git diff --cached --name-only; git ls-files --others --exclude-standard)
   node "${ROOT}/tools/release-regression/verify.mjs" --report "${RELEASE_REPORT}" --key "${TRUSTED_RELEASE_KEY}" --commit "${RELEASE_COMMIT}" --root "${ROOT}"
+  # External AWS/IAM policies can change after a signed local test run. Recheck the actual
+  # instance role at each existing verification boundary, including immediately before publication.
+  node "${ROOT}/tools/release-regression/production-role.mjs" --local --commit "${RELEASE_COMMIT}"
 }
 verify_release
 
