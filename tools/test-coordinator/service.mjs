@@ -175,6 +175,9 @@ export async function serviceCommand(action, { home = defaultHome(), label = LAB
     if (dryRun) return { dryRun: true, plistPath: plistPath(label), plist: content };
     if (busy) throw Error(`The service worker is running job ${busy.id}; reinstalling would orphan it. Wait until it finishes`);
     fs.mkdirSync(path.join(home, 'service'), { recursive: true, mode: 0o700 });
+    // launchd creates its log with 644 otherwise; keep it owner-only like every other coordinator file.
+    const logFile = path.join(home, 'service', 'worker.log');
+    fs.closeSync(fs.openSync(logFile, 'a', 0o600)); fs.chmodSync(logFile, 0o600);
     fs.mkdirSync(path.dirname(plistPath(label)), { recursive: true });
     const file = plistPath(label), tmp = `${file}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, content, { mode: 0o600 });
