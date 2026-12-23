@@ -1,5 +1,5 @@
 import type { Workspace, WorkspaceMember } from '@prisma/client'
-import { effectiveWorkspaceFeature, WORKSPACE_FEATURES, type FeatureDecision } from './contracts'
+import { effectiveWorkspaceFeature, UNSAVED_FEATURE_SETTING, WORKSPACE_FEATURES, type FeatureDecision } from './contracts'
 import type { WorkspaceTx } from './context'
 
 export type WorkspaceFeatureId = typeof WORKSPACE_FEATURES[number]
@@ -94,8 +94,8 @@ export async function memberFeatureDecisions(
       memberOverride: override,
     })
     return {
-      feature, entitled: policy?.entitled ?? false, enabled: policy?.enabled ?? false,
-      memberDefault: policy?.memberDefault ?? true, memberOverride: override ?? null, ready, ...decision,
+      feature, entitled: policy?.entitled ?? UNSAVED_FEATURE_SETTING.entitled, enabled: policy?.enabled ?? UNSAVED_FEATURE_SETTING.enabled,
+      memberDefault: policy?.memberDefault ?? UNSAVED_FEATURE_SETTING.memberDefault, memberOverride: override ?? null, ready, ...decision,
     }
   })
 }

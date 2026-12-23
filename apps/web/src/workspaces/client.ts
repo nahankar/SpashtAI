@@ -51,6 +51,6 @@ export interface Workspace {
   limits: { maxMembers: number; dailyEvaluations: number; concurrentVoice: number };
 }
 export interface Membership { id: string; role: 'OWNER' | 'ADMIN' | 'LEARNER'; state: 'INVITED' | 'ACTIVE' | 'SUSPENDED' }
-export interface Feature { feature: string; entitled: boolean; enabled: boolean; memberDefault: boolean; allowed?: boolean; ready?: boolean; reason?: string | null }
+export interface Feature { feature: string; entitled: boolean; enabled: boolean; memberDefault: boolean; allowed?: boolean; ready?: boolean; reason?: string | null; /** Platform list only: false for a supported product never saved for this workspace (shown off). */ saved?: boolean }
 export interface Entry { workspace: Workspace; membership: Membership; accessToken: string | null; expiresInSeconds?: number; notice: string }
 export interface Snapshot extends Omit<Entry, 'accessToken'> { counts: { active: number; invited: number; suspended: number } | null; features: Feature[] }

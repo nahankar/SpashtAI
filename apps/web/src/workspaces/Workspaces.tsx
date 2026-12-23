@@ -18,6 +18,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { identityToken, workspaceRequest as request, type Feature, type Membership, type Workspace } from './client'
 import { WorkspaceShell } from './shell/WorkspaceShell'
 import { featureLabel } from './shell/model'
+import { platformFeatureChange } from './platformFeatureChange'
 import { BrandingCard } from './admin/SettingsPage'
 
 function ErrorNotice({ error }: { error: string }) { return error ? <p role="alert" className="rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm text-destructive">{error}</p> : null }
@@ -50,16 +51,15 @@ export function OrganizationWorkspace() {
   return <WorkspaceShell key={slug} slug={slug} />
 }
 
-/** Platform staff decide entitlements; switching one off also turns the product off for the workspace. */
-function PlatformFeatures({ features, busy, onSave }: { features: Feature[]; busy: boolean; onSave: (feature: string, value: { entitled: boolean; enabled: boolean; memberDefault: boolean }) => void }) {
-  const set = (row: Feature, change: Partial<Feature>) => {
-    const value = { entitled: row.entitled, enabled: row.enabled, memberDefault: row.memberDefault, ...change }
-    if (!value.entitled) value.enabled = false
-    onSave(row.feature, value)
-  }
+/**
+ * Platform staff decide entitlements. The server lists every supported product, including ones added after
+ * the workspace was created (shown off until saved); a change saves that product's complete row.
+ */
+export function PlatformFeatures({ features, busy, onSave }: { features: Feature[]; busy: boolean; onSave: (feature: string, value: { entitled: boolean; enabled: boolean; memberDefault: boolean }) => void }) {
+  const set = (row: Feature, change: Partial<Feature>) => onSave(row.feature, platformFeatureChange(row, change))
   return <Card><CardHeader><CardTitle className="text-base">Entitlements</CardTitle><CardDescription>Products marked not yet available stay unavailable to members until their organization path is complete, whatever is set here.</CardDescription></CardHeader>
     <CardContent><Table><TableHeader><TableRow><TableHead>Product</TableHead><TableHead>Entitled</TableHead><TableHead>Enabled</TableHead><TableHead>Default for members</TableHead></TableRow></TableHeader>
-      <TableBody>{features.map(row => <TableRow key={row.feature}><TableCell className="font-medium">{featureLabel(row.feature)}</TableCell>
+      <TableBody>{features.map(row => <TableRow key={row.feature}><TableCell className="font-medium">{featureLabel(row.feature)}{row.saved === false && <span className="ml-2 text-xs font-normal text-muted-foreground">Not yet saved</span>}</TableCell>
         <TableCell><Switch aria-label={`${row.feature} entitled`} checked={row.entitled} disabled={busy} onCheckedChange={entitled => set(row, { entitled })} /></TableCell>
         <TableCell><Switch aria-label={`${row.feature} enabled`} checked={row.enabled} disabled={busy || !row.entitled} onCheckedChange={enabled => set(row, { enabled })} /></TableCell>
         <TableCell><Switch aria-label={`${row.feature} memberDefault`} checked={row.memberDefault} disabled={busy} onCheckedChange={memberDefault => set(row, { memberDefault })} /></TableCell>

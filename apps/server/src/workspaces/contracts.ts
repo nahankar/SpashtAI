@@ -67,6 +67,22 @@ export class WorkspaceError extends Error {
 export function workspacesEnabled() { return process.env.WORKSPACES_ENABLED === 'true' }
 
 export type FeatureDecision = { entitled: boolean; enabled: boolean; memberDefault: boolean }
+
+/**
+ * Setting shown for a catalog feature the workspace has never saved, such as one added after the
+ * workspace was created. Read-only: nothing is written until a platform admin saves it, and every
+ * value is off so displaying (or then entitling) it can never grant members access by default.
+ */
+export const UNSAVED_FEATURE_SETTING: Readonly<FeatureDecision> = Object.freeze({ entitled: false, enabled: false, memberDefault: false })
+
+/** One setting per supported feature, in catalog order: saved choices as stored, unsaved ones off. */
+export function catalogFeatureSettings(saved: ReadonlyArray<{ feature: string } & FeatureDecision>) {
+  return WORKSPACE_FEATURES.map(feature => {
+    const row = saved.find(item => item.feature === feature)
+    const setting = row ?? UNSAVED_FEATURE_SETTING
+    return { feature, entitled: setting.entitled, enabled: setting.enabled, memberDefault: setting.memberDefault, saved: Boolean(row) }
+  })
+}
 export function effectiveWorkspaceFeature(input: {
   workspaceActive: boolean; memberActive: boolean; tenantReady: boolean; platformAllowed: boolean;
   policy?: FeatureDecision; memberOverride?: boolean;

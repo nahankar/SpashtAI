@@ -8,7 +8,7 @@ import { Prisma } from '@prisma/client'
 import { signWorkspaceToken } from '../lib/jwt'
 import {
   brandingSchema, createWorkspaceSchema, effectiveWorkspaceFeature, featureSettingsSchema,
-  featureSchema, limitsSchema, invitationLimitsSchema, platformFeatureSchema, updateMemberSchema, WORKSPACE_FEATURES, WorkspaceError,
+  catalogFeatureSettings, featureSchema, limitsSchema, invitationLimitsSchema, platformFeatureSchema, updateMemberSchema, WORKSPACE_FEATURES, WorkspaceError,
 } from './contracts'
 import { memberFeatureDecisions } from './productAccess'
 import { eraseMemberHistory } from './memberDeletion'
@@ -84,7 +84,7 @@ export function listPlatformWorkspaces(actorId: string) {
   return withPlatformWorkspaceAdmin(actorId, async tx => {
     const rows = await tx.workspace.findMany({ where: { kind: 'ORGANIZATION' }, orderBy: { createdAt: 'desc' }, take: 100,
       include: { _count: { select: { members: { where: { state: { not: 'SUSPENDED' } } } } }, features: true, members: { where: { role: 'OWNER' }, select: { id: true, state: true, user: { select: { email: true } } } } } })
-    return rows.map(row => ({ ...presentWorkspace(row), members: row._count.members, features: row.features,
+    return rows.map(row => ({ ...presentWorkspace(row), members: row._count.members, features: catalogFeatureSettings(row.features),
       createdAt: row.createdAt, owners: row.members.map(m => ({ id: m.id, email: m.user.email, state: m.state })) }))
   })
 }
