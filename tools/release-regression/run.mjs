@@ -8,6 +8,8 @@ import { assertClean, git, localEndpoint, policyDigest, sha256, signReport, vali
 import { policy } from './policy.mjs';
 import { randomUUID } from 'node:crypto';
 import { validateProductionRoleEvidence } from './production-role.mjs';
+import { fixtureDatabase, openFixture } from './voice-matrix.mjs';
+import { MUTABLE, assertFlagSettled, reconcileFlag } from './flag-recovery.mjs';
 
 const root = realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..'));
 const json = file => JSON.parse(readFileSync(file, 'utf8'));
@@ -28,6 +30,18 @@ try {
     if (u.protocol !== 'postgresql:' || !['localhost', '127.0.0.1'].includes(u.hostname)) throw Error(`Missing isolated test database: ${name}`);
   }
   for (const key of ['target', 'api', 'livekit']) localEndpoint(c.voice[key]);
+  fixtureDatabase(c.voice.fixtureDatabaseUrl);
+  if (!MUTABLE.every(k => typeof c.voice.fixtureFlagBaseline?.[k] === 'boolean')) throw Error('Private configuration needs voice.fixtureFlagBaseline {hidden, enabled, disabled}');
+  // Independent fixture-flag check (separate from the matrix): reconcile a dead owner's unfinished record if
+  // asked, then require no unresolved record, no live owner and the configured baseline value.
+  const fixtureFlag = async (phase, { reconcile = false } = {}) => {
+    const f = await openFixture(c.voice, c.voice.organization);
+    try {
+      if (reconcile) { const r = await reconcileFlag({ store: f.store, dir: f.dir, target: f.target }); if (r !== 'none') console.log(`Fixture flag reconciled before ${phase}: ${r}`); }
+      return await assertFlagSettled({ store: f.store, dir: f.dir, target: f.target, baseline: c.voice.fixtureFlagBaseline });
+    } catch (error) { throw Error(`Fixture flag check before ${phase} failed: ${error.message}`); }
+    finally { await f.db.$disconnect().catch(() => {}); }
+  };
   out = path.join(root, '.release-regression', 'runs', `${commit}-${Date.now()}`);
   mkdirSync(out, { recursive: true, mode: 0o700 });
   report = { schema: 1, commit, tree: git(root, 'rev-parse', 'HEAD^{tree}'), policyDigest,
@@ -85,11 +99,13 @@ try {
   await stage('voice-tool-typecheck', npm, ['run', 'typecheck'], tool);
   const toolFile = path.join(out, 'voice-tool-tests.json');
   await stage('voice-tool-tests', npm, ['test', '--', '--reporter=json', `--outputFile=${toolFile}`], tool, () => ({ ...validateVitest(json(toolFile)), resultDigest: sha256(readFileSync(toolFile)) }));
+  // The flag is global: Personal results also depend on it, so it must be settled before either group.
+  await fixtureFlag('the voice groups', { reconcile: true });
   for (const context of ['personal', 'organization']) {
     const scope = c.voice[context];
     const evidence = path.join(tool, 'runs', `release-${commit}-${context}-${Date.now()}`);
     const args = ['tools/release-regression/voice-matrix.mjs', '--config', path.resolve(values.config), '--context', context, '--output', evidence];
-    await stage(`voice-${context}`, process.execPath, args, root, () => {
+    const voiceStage = stage(`voice-${context}`, process.execPath, args, root, async () => {
       const files = walk(evidence), workflows = files.filter(f => path.basename(f) === 'workflow.json');
       if (workflows.length !== policy.scenarios.length) throw Error('Missing or duplicate voice workflow');
       const outcomes = workflows.map(json);
@@ -108,9 +124,23 @@ try {
         workspace: context === 'organization' ? scope.slug : 'Personal', target: c.voice.target, scenario }));
       // Bind the complete evidence bundle, including microphone audio and browser playback diagnostics.
       const digest = sha256(files.sort().map(f => `${path.relative(evidence, f)}:${sha256(readFileSync(f))}`).join('\n'));
+      // The matrix restored the flag itself; verify that independently before the stage can pass.
+      if (context === 'organization') await fixtureFlag('passing voice-organization');
       return { scenarios, evidenceDigest: digest, evidenceDirectory: evidence };
     }, 150 * 60_000);
+    try { await voiceStage; }
+    catch (error) {
+      if (context !== 'organization') throw error;
+      // After a failure, timeout or kill, repair promptly when the matrix could not (its owner is gone).
+      let recovery;
+      try { await fixtureFlag('reporting the failure', { reconcile: true }); recovery = 'fixture flag reconciled and verified'; }
+      catch (flagError) { recovery = `${flagError.message}. Resolve with voice-matrix.mjs --recovery status|reconcile|resolve before any further run`; }
+      throw Error(`${error.message}. ${recovery}`);
+    }
   }
+  // No unresolved recovery and the baseline value, or no signed pass. Checked before the final role proof so
+  // it never eats into that proof's 120 s freshness window.
+  await fixtureFlag('signing');
   await roleCheck('production-role-permissions-final');
   unchanged(); report.finishedAt = new Date().toISOString(); report.outcome = 'passed';
   const signed = signReport(report, readFileSync(c.signingKey));

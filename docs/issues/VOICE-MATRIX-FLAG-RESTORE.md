@@ -2,8 +2,8 @@
 
 **Type:** correctness issue in the existing **sequential** release runner. It is independent of parallel
 voice testing.
-**Status:** open. The finding is verified; the fix is proposed but not implemented. Release checks, signing
-and deployment controls are unchanged.
+**Status:** fixed on branch `claude/voice-flag-recovery` (not merged; see "Fix as implemented" below).
+Release checks, signing and deployment controls are unchanged.
 
 ## Finding
 
@@ -106,3 +106,28 @@ verified*, not guaranteed at the moment of termination.
   it is.
 - Because it changes the canonical runner, it needs its own review and a complete signed release run
   before any production use.
+
+## Fix as implemented (branch `claude/voice-flag-recovery`)
+
+- **`tools/release-regression/flag-recovery.mjs`** implements the durable write-ahead protocol:
+  - atomic owner lock with dead-owner takeover;
+  - reconcile before reading the original;
+  - a configured baseline that a leftover value must match;
+  - fsynced, checksummed, target-bound records;
+  - compare-and-set changes and restores, a verified read-back before clearing, and fail-closed errors.
+- **`voice-matrix.mjs`:**
+  - async scenario children instead of `spawnSync`;
+  - a signal fast path that stops the child within 5 s and restores;
+  - `--recovery status|reconcile|resolve` operator commands.
+- **`run.mjs`** checks the flag independently:
+  - before the voice groups (with reconciliation);
+  - before `voice-organization` can pass;
+  - after a failed organization stage (best-effort reconciliation, reported in the blocked reason);
+  - before signing.
+- **Tests:**
+  - `test/flag-recovery.test.mjs` (gate discovery) uses real child-process SIGTERM/SIGKILL against a
+    file-backed store.
+  - `test-db/flag-recovery-postgres.test.mjs` is opt-in and runs against a disposable Postgres.
+- **Not instantaneous.** After SIGKILL, a crash or a reboot, restoration happens at the next reconciliation.
+  An intervening change, an unverifiable restore or a corrupt record needs operator action, which is
+  documented in `tools/release-regression/README.md`.

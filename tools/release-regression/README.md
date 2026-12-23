@@ -61,10 +61,66 @@ Use separate Personal and organization accounts: joining an organization restric
 The automatic learner must exercise automatic Interview and the manual learner manual controls.
 Organization manual/automatic mode is currently controlled by the global `interview_conversation` flag.
 The release fixture controller switches that flag between scenarios in an explicitly named isolated
-`spashtai_regression_*` local database with a workspace named `Release regression lab`, then restores it
-in `finally`. It cannot point at production. The candidate itself never changes flags; all five cases
-remain mandatory. Supply `voice.fixtureDatabaseUrl` using the fixture administrator, while the running
-application uses a separate restricted runtime role.
+`spashtai_regression_*` local database with a workspace named `Release regression lab`. It cannot point at
+production. The candidate itself never changes flags; all five cases remain mandatory. Supply
+`voice.fixtureDatabaseUrl` using the fixture administrator, while the running application uses a separate
+restricted runtime role.
+
+### Fixture-flag recovery
+
+Configure `voice.fixtureFlagBaseline` (`hidden`, `enabled`, `disabled` booleans): the value the flag must have
+whenever no run owns it. Optionally set `voice.flagRecoveryDirectory`. The default is
+`~/.spashtai-private/voice-flag-recovery`, a private directory (mode 700) that only this user may own. The
+runner refuses a configuration without a baseline.
+
+`flag-recovery.mjs` makes every flag change durable and recoverable:
+
+- **One owner.** One owner per fixture database, workspace and flag, through an atomic lock. A live owner is
+  never displaced. A dead owner's lock (its pid and start time no longer match) is taken over.
+- **Reconcile first.** An unresolved record is reconciled before a new run reads the original. Then the
+  current value must equal the configured baseline, so a leftover value is never adopted as the original.
+  That includes a value left by a run killed before this protection existed.
+- **Write ahead.** The original, and each intended value, are written to a private, fsynced, checksummed record
+  **before** the change. The change itself is a compare-and-set on the observed values and `updatedAt`.
+  Restoration is also a compare-and-set, is read back and verified, and only then is the record deleted.
+- **Intervening changes fail closed.** A value or `updatedAt` this run did not write is an intervening change.
+  It is never overwritten; the record is kept and the error says how to resolve it. Records are bound to
+  host, port, database and workspace id, with no credentials. A corrupt, tampered or misplaced record, an
+  unsafe directory, or an unreadable database also fails closed, with nothing changed.
+
+When restoration happens:
+
+| Event | When the flag is restored |
+| --- | --- |
+| Completion, scenario failure, scenario timeout | Immediately, before the matrix exits |
+| `SIGTERM`/`SIGINT`/`SIGHUP` (including the runner's stage-timeout `SIGTERM` to the process group) | Before exit. The scenario child is stopped within 5 s, inside the runner's 10 s escalation window |
+| `SIGKILL`, a crash, power loss or reboot | **Not immediately.** At the next reconciliation: the canonical runner after a failed organization stage, the runner before the next voice groups, the next matrix start, or `--recovery reconcile` |
+| Intervening change, unverifiable restore, corrupt record or unreachable database | Never automatically. **Operator action** is required, and the record stays until then |
+
+The canonical runner checks independently of the matrix:
+
+- It reconciles and requires a settled flag (no record, no live owner, the baseline value) before the voice
+  groups.
+- It requires the same before `voice-organization` can pass.
+- It requires it again before signing, ahead of the final production-role proof, so that proof's 120 s
+  window is unchanged.
+
+An unresolved record therefore blocks the release; no pass is signed. The signed report format, policy,
+stages, scenarios and verification are unchanged.
+
+Operator commands, all bound to the private config's fixture:
+
+```sh
+node tools/release-regression/voice-matrix.mjs --config PRIVATE --context organization --recovery status
+node tools/release-regression/voice-matrix.mjs --config PRIVATE --context organization --recovery reconcile
+# after inspecting the fixture database, when reconciliation refused:
+node tools/release-regression/voice-matrix.mjs --config PRIVATE --context organization --recovery resolve \
+  --record RECORD_ID --action restore-original    # or keep-current
+```
+
+For a corrupt record, inspect the flag, set it to the baseline yourself if needed, then remove the named record
+file. `tools/release-regression/test-db/flag-recovery-postgres.test.mjs` is an opt-in check against a
+**disposable** Postgres (`FLAG_RECOVERY_TEST_DATABASE_URL`). Never point it at a shared database.
 Keep these accounts, cookies, provider credentials, logs and recordings private.
 
 The signing key is an Ed25519 private key, mode 600, outside the repository. Protect access to the runner
