@@ -81,6 +81,45 @@ Unchanged:
   `fe139a9f` and `1b1f59cc` in order and returned to "Queue empty". Worker availability is not a test result.
 - **The commit after the checks changes documentation only.** It adds these results and one timing row.
 
+## Integration verification before merging to `main` (2026-12-23)
+
+**Tested candidate:** merge commit `36193618e99a2cb90afd41a738449c8dfbc2da0b` (tree `cc8d3809ae00`).
+- First parent is `origin/main` `7e6aaf8b8e96232520495c1dc06032db8f68901e`.
+- Second parent is `claude/unattended-test-worker` `23692172cd921bb570b8625512cac5cd9eb0e77e`.
+- No conflicts. Only the 12 intended tooling and documentation files differ from `main`.
+- Unchanged: release runner, policy, gate, verifier, voice matrix, production-role check, `apps/` and `infra/`.
+
+**Clean integration checkout and setup:**
+- A dedicated worktree with no `.env` files.
+- `npm ci --no-audit --no-fund`, the locked equivalent of the documented `npm install`.
+- `npm --workspace apps/server run prisma:generate` with `DATABASE_URL` unset. This generates the client only and
+  makes no database connection.
+- Between the two candidates, `main`'s new commit changed no lockfile, Prisma schema or tooling, so the same
+  dependencies apply.
+
+**Common-queue focused jobs, run by the unattended service:**
+
+| Job | Commit | Command | Result |
+| --- | --- | --- | --- |
+| `3e8dbb5e` | `3619361` | `node --test tools/release-regression/test/voice-fixtures.test.mjs` | **2/2 passed**. This was the previously failing check. |
+| `8f5d7912` | `3619361` | `npm run regression:gate-tests` (discovers `tools/release-regression/test/*.test.mjs`, including the coordinator bridge) | **86/86 passed** |
+| `8f5d7912` | `3619361` | `npm run test:coordinate:check` (`tools/test-coordinator/test/*.test.mjs`) | **41/41 passed** |
+
+- **Dependency explanation confirmed.** The earlier merged run (`1b1f59cc`, 84/85) failed only because the
+  throwaway checkout lacked `@prisma/client`. With locked dependencies, the same file passes. The earlier
+  count of 85 recorded the failing file as one test, and it contains two.
+- **Earlier candidate, superseded because `main` advanced during verification.** Candidate `26e332c` on `main`
+  6e76f00, and its record commit `ed18828`, gave identical results (jobs `59b1ee6d`, `712109a4`, `837ff67e`,
+  `e0435ce1`).
+- **Private logs:** `~/.spashtai-testing/jobs/<job-id>/runner.log`. Plans are in the integration checkout's
+  ignored `.release-regression/private/`.
+
+These are tooling checks only. They are not an application release pass and do not affect the canonical suite,
+the signed exact-commit/tree attestation or `infra/ec2/deploy.sh`.
+
+**The commit after `3619361` changes documentation only** (this section). It was rerun through the queue before
+`main` was fast-forwarded.
+
 ## Known limitations
 
 - **`SIGTERM` stops the service on purpose.** An intentional stop exits 0, which launchd does not restart. Only
