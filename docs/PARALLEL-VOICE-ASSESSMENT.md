@@ -81,7 +81,7 @@ voice or paid provider session was started for this assessment.
 | 78d237c | 28.7 | 29.0 | 63.1 (queue) |
 | 6e76f00 | 28.8 | 29.9 | 62.5 (queue) |
 | 7e6aaf8 (`04fa6dd5`) | 27.7 | blocked on the 3rd scenario's preflight | 40.2, blocked |
-| 7e6aaf8 rerun (`ba49bf4d`) | 27.5 | in progress at writing | — |
+| 7e6aaf8 rerun (`ba49bf4d`) | 27.5 | 30.0 | 61.3 (queue, passed) |
 | Earlier 2f2641e / d5c957d / 40cec6a | 28.1, 28.9, 28.4, 28.6, 30.5, 29.4 | 27.9 | Not complete passes |
 
 Wall time is measured from the stage's start timestamp to the last workflow write. Scenario durations come
@@ -90,7 +90,7 @@ from `report.json` `durationMs`.
 - **Complete passing groups:**
   - Personal: 11 passes in 13 full-group attempts, **27.5–30.5 min** (median about 28.6). The two failures were
     Elevate scenarios.
-  - Organization: 4 complete passes, **27.9–29.9 min**. Only 4 of 8 full-group attempts passed. The others
+  - Organization: 5 passes in 9 full-group attempts, **27.9–30.0 min**. The others
     were a hesitant failure, a silence failure (one group ran 43.9 min wall), an inconclusive Elevate and a
     preflight block. Some of these occurred while defects were being fixed.
 - **Scenario times are stable:**
@@ -104,7 +104,7 @@ from `report.json` `durationMs`.
   | Elevate | 5.7–8.3 |
 
   Interviews are wall-clock bound by the app's 5-minute practice timer, so they cannot be compressed.
-- **Non-voice stages:** about 3.6–5.4 min in total.
+- **Non-voice stages:** about 3.5–5.4 min in total. For example, `ba49bf4d` reached voice 3.5 min after it started.
 
 ## Estimated savings and uncertainty
 

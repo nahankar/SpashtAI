@@ -66,8 +66,20 @@ Unchanged:
   - a wait on the protected run;
   - SIGKILL, followed by a launchd restart after about 22 s;
   - a clean uninstall with no restart.
-- **Final-commit checks** for this branch, and for the branch merged with current `origin/main`: submitted to
-  the common queue as focused jobs, run by the unattended service. Results are recorded below.
+- **Common-queue focused jobs**, run by the live unattended service at 13:05–13:06Z, after another session's
+  release finished:
+  - `fe139a9f`, on this branch at `0f82914`: `node --test tools/release-regression/test/*.test.mjs` gave
+    **75/75 passed** (`completed`; a focused completion is not a release pass).
+  - `1b1f59cc`, on this branch merged with `origin/main` 6e76f00 (throwaway detached merge `830eb09`, never
+    pushed, checkout since removed): **84/85**. All 14 coordinator and service tests passed against `main`'s
+    policy-v2 fixtures.
+- **Remaining failure.** `voice-fixtures.test.mjs` could not import `@prisma/client`, because the throwaway
+  checkout had no `node_modules`. The file is unchanged by this branch, and it passes in full release
+  gate-tests where dependencies are installed (for example, `ba49bf4d` today). Install dependencies before
+  rerunning it.
+- **The service has already worked end to end.** It ran queued jobs `31fd0eec` (another session's),
+  `fe139a9f` and `1b1f59cc` in order and returned to "Queue empty". Worker availability is not a test result.
+- **The commit after the checks changes documentation only.** It adds these results and one timing row.
 
 ## Known limitations
 
