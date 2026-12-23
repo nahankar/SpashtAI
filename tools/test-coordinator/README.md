@@ -86,7 +86,7 @@ proof they are safe.
 
 - `work` attempts at most one job, then exits. Queued jobs submitted later stay queued.
 - `work --watch` keeps working in that terminal. It writes a heartbeat and survives transient errors.
-- `work --service` is the launchd entry point (below). Do not run it by hand.
+- `work --service` is the launchd entry point (below). It refuses when started by hand.
 
 ## Unattended worker (macOS launchd)
 
@@ -127,10 +127,13 @@ Install from a clean committed coordinator checkout. The installer refuses while
 
 ```sh
 node tools/test-coordinator/install.mjs
-node "$HOME/.spashtai-testing/spasht-test.mjs" service install --dry-run   # review the plist
-node "$HOME/.spashtai-testing/spasht-test.mjs" service install
+node "$HOME/.spashtai-testing/spasht-test.mjs" service install --dry-run   # review the plist (read-only)
+node "$HOME/.spashtai-testing/spasht-test.mjs" service install --reason "First install"   # owner, interactive
 node "$HOME/.spashtai-testing/spasht-test.mjs" service status
 ```
+
+`service install` is owner maintenance (see below): it asks the owner to type a confirmation phrase in an
+interactive Terminal and refuses while any test is active.
 
 **One-time macOS privacy grant (required when checkouts live under `~/Documents`, `~/Desktop` or
 `~/Downloads`).** A launchd process has no Terminal privacy grant of its own. Reading a protected folder
@@ -142,8 +145,9 @@ granted, the worker reports the job as waiting with the access reason, and the j
 2. On Apple Silicon, Homebrew `node` is ad-hoc signed, so the grant may be tied to the exact build. After
    `brew upgrade node`, confirm access again with `service status`.
 
-Upgrade: run `install.mjs`, then `service install` again while the service is idle. It refuses while the
-service worker owns an active job.
+Upgrade: run `install.mjs` (this changes the launcher only and never touches the running worker). To move the
+running service to the new version, the owner drains it, waits until no test is active, then runs
+`service install --reason "..."`. It refuses while any test or unmanaged voice/release process is active.
 
 ### Status and diagnostics
 
@@ -156,29 +160,93 @@ heartbeat age and current activity, plus these diagnostics:
 | `NO CONTINUOUS WORKER` | Only a one-shot worker is active. Later queued jobs will strand. |
 | `ORPHANED JOB` | A job's worker is gone. It is closed as blocked once its processes exit. |
 | `SERVICE STOPPED` | The restart-loop guard stopped the service. |
+| `SERVICE MAINTENANCE-DRAINING` / `-DISABLED` | The owner paused or stopped the service with a recorded reason. Do not undo it. |
+| `SERVICE UNLOADED-UNEXPECTEDLY` | The plist is installed but launchd has not loaded it, and there is **no** maintenance record: it was stopped outside supported tooling. Report it to the owner; do not reload it. |
+| `SERVICE LOADED-WITHOUT-HEARTBEAT` | launchd has it loaded but no worker heartbeat is live (often a restart after a crash). |
 | `Worker … is waiting: …` | The hold, unmanaged run, runtime or privacy reason blocking the next start. |
 
 `service status` adds the launchd state (`state`, `pid`, `runs`, last exit) and the log path. The log lives at
 `~/.spashtai-testing/service/worker.log` (private) and holds fixed event messages only, never environment
 values or raw errors.
 
-### Disable, uninstall and recovery
+### Troubleshooting a queued job (read-only)
 
 ```sh
-node "$HOME/.spashtai-testing/spasht-test.mjs" hold --reason "maintenance"   # stop new starts first
-node "$HOME/.spashtai-testing/spasht-test.mjs" service disable               # bootout + stay off after reboot
-node "$HOME/.spashtai-testing/spasht-test.mjs" service uninstall             # also removes the plist
-node "$HOME/.spashtai-testing/spasht-test.mjs" service reset                 # after a restart-loop stop
+node "$HOME/.spashtai-testing/spasht-test.mjs" status --markdown
+node "$HOME/.spashtai-testing/spasht-test.mjs" service doctor
+node "$HOME/.spashtai-testing/spasht-test.mjs" service status
 ```
 
-`disable` and `uninstall` refuse while the service worker runs a job, because stopping it would orphan that job.
-They never touch jobs, holds, evidence or test processes. After a crash or reboot:
+`service doctor` takes no lock, writes no state and calls no mutating launchctl command. It lists the service
+state and its reason, queued and active jobs, everything that blocks the next start (holds, unmanaged
+processes, active job and its processes, Node mismatch, maintenance, worker wait reason), diagnostics and the
+recent private service events. If the service is not running and **your own** job is queued, you may run a
+one-shot `work` in your terminal; never disable, unload, reinstall, `kill` or `launchctl` the worker to get a
+job started.
 
-1. Check `status`.
-2. The service closes the interrupted job as blocked once its processes have gone.
-3. Resubmit for a fresh complete run.
+### Owner maintenance (drain, disable, resume, uninstall, reset, install)
 
-Use `recover --job` only for a job with no recorded child, after inspecting its process tree yourself.
+Inventory of supported commands that can interrupt, replace or reverse the worker:
+
+| Command | Effect | Refuses while a test is active |
+| --- | --- | --- |
+| `service drain` | Records maintenance `draining`. The running job finishes normally; no new job starts. | No (it is the safe first step) |
+| `service disable` | Records maintenance `disabled`, then `launchctl bootout` + `disable`. | Yes |
+| `service uninstall` | As disable, and removes the plist. | Yes |
+| `service install` | Writes a new plist; replaces a loaded worker (bootout, bootstrap). Ends maintenance. | Yes |
+| `service resume` | Clears maintenance; re-bootstraps an installed, unloaded agent. | No (starts nothing early: queue rules apply) |
+| `service reset` | Clears the restart-loop guard; kickstarts a loaded agent with no process. | No |
+
+Every one of them requires `--reason "..."` (4–120 characters, one line, no secrets) and owner approval: the
+Mac's owner types `<action> the shared test worker` in an interactive Terminal. With no terminal (an agent
+shell, a pipe, CI) they refuse and change nothing. **Ordinary permission to run or fix tests is not
+maintenance approval.** Agents must not run these commands, fake a terminal or pipe the phrase. Other
+commands that could disturb a worker are also guarded: `work --service` refuses outside launchd,
+`repair-lock` refuses while any worker heartbeat is live, and alternative service labels are refused for the
+shared home (no competing installations). `plist`, `status`, `doctor`, `install --dry-run` are read-only.
+
+Safe maintenance flow (owner):
+
+```sh
+S="$HOME/.spashtai-testing/spasht-test.mjs"
+node "$S" service drain --reason "Upgrade coordinator"      # current job finishes, nothing new starts
+node "$S" service doctor                                     # wait until no active job or unmanaged run
+node "$S" service disable --reason "Upgrade coordinator"   # or: service install --reason ... for a version move
+node "$S" service resume --reason "Upgrade done"            # after disable; install ends maintenance itself
+```
+
+`disable`, `uninstall` and `install` check for active jobs and unmanaged voice/release processes before
+asking and again after the confirmation. They never touch jobs, holds, evidence or test processes.
+
+**Private audit log.** `~/.spashtai-testing/service/events.jsonl` (mode 600) records each approved maintenance
+action with its reason, each refused attempt, worker starts and stops (signal, whether maintenance approved
+it), deferred terminations and unclean previous exits. Fixed fields only: no environment values, arguments or
+raw errors. The maintenance record itself is `service/maintenance.json`.
+
+### Crash versus maintenance
+
+- **Unexpected crash or kill.** launchd restarts the worker (abnormal exit, at most every 30 s). The new worker
+  records `previous-worker-exited-uncleanly`, closes an interrupted job as blocked once its processes have
+  gone (no retry, no inferred pass), and continues. The restart-loop guard stops after 5 starts in 10 minutes.
+- **A stray `SIGTERM` (for example `launchctl kickstart -k` or `kill`) during a test** is deferred: the worker
+  lets the job finish, then exits. Without a maintenance record it exits 1, so a still-loaded agent restarts.
+- **Owner maintenance** exits 0 and is never reversed automatically. Even if someone reloads the agent
+  directly, a worker that finds a maintenance record claims nothing until the owner runs `service resume`.
+- **Unloaded outside supported tooling** (`launchctl bootout`/`disable` run directly): launchd does not
+  restart an unloaded agent and the coordinator deliberately does not reload itself, so it cannot fight a real
+  maintenance action. Status reports `SERVICE UNLOADED-UNEXPECTEDLY` with the last recorded stop; the owner
+  decides whether to `service resume`.
+
+### Limitations
+
+These are guards against accidental disruption by cooperating agents and scripts, not a security boundary.
+Any software running as the same macOS user can still run `launchctl bootout`/`disable`, send `SIGKILL`
+(which cannot be deferred), edit the plist or the state files, or fake an interactive terminal. A `bootout`
+during a test removes the worker immediately; its detached test child may continue, and the job is closed as
+blocked when the service next runs and the processes have gone. Audit records exist only for actions that go
+through the coordinator; direct `launchctl` use is visible only as an unexpected unload. Recovery after a
+crash or reboot: check `status`; the service closes an interrupted job as blocked; resubmit for a fresh
+complete run. Use `recover --job` only for a job with no recorded child, after inspecting its process tree.
 
 Linux has no launchd. Run `work --watch` under a `systemd --user` unit with `Restart=on-failure` and
 `Environment=HOME=… PATH=/usr/bin:/bin`. The same heartbeat, guard and recovery rules apply.
@@ -264,6 +332,10 @@ revision/config drift, private output, holds, failed and unsigned releases, and 
 `service.test.mjs` runs the real continuous worker loop in separate processes through a test-only harness against
 synthetic homes. It covers kill-and-replace without duplicate execution, automatic blocked closure, holds, one
 service instance, the restart-loop guard, environment preservation under a minimal launchd-like environment,
-runtime and privacy waits, and the launchd definition.
+runtime and privacy waits, and the launchd definition. `maintenance.test.mjs` covers owner approval and its
+refusal from non-interactive shells, active-job and unmanaged-run refusals, drain/resume, deferred termination,
+crash versus maintenance exits, unclean-exit records, read-only doctor and the private audit log. It uses a fake
+`launchctl`, a temporary LaunchAgents directory and the label `com.spashtai.test-worker.guardtest`; it never
+touches the live service.
 They do **not** certify application voice behavior. A bridge in the existing gate-test discovery includes
 these tests in future complete release runs without removing any existing stage or scenario.

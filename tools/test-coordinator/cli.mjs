@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
-import { Coordinator, defaultHome, repairLock, isTerminal, markdownStatus } from './core.mjs';
-import { runWorker, serviceCommand } from './service.mjs';
+import { Coordinator, defaultHome, repairLock, isTerminal, markdownStatus, workerRecords } from './core.mjs';
+import { runWorker, serviceCommand, serviceOverview, LABEL } from './service.mjs';
 
 const help = `SpashtAI common test coordinator (local Mac/Linux, one heavy job at a time)
   status [--markdown]
@@ -9,15 +9,19 @@ const help = `SpashtAI common test coordinator (local Mac/Linux, one heavy job a
   submit --profile focused --root CHECKOUT --plan PRIVATE_JSON --owner LABEL
   work                            Attempt at most one queued job, then exit
   work --watch                    Keep working in this terminal (heartbeat, recovers orphaned jobs as blocked)
-  work --service                  Supervised worker entry point used by launchd; do not run by hand
-  service install [--node PATH] [--dry-run]   Install/start the per-user launchd worker (macOS)
-  service status | disable | uninstall | reset | plist   (--service-label only for isolated self-tests)
+  work --service                  launchd entry point only; refuses when started by hand
+  service status | doctor | plist Read-only: service state, why queued jobs wait, recent audit events
+  service install --reason TEXT [--node PATH] [--dry-run]
+  service drain|disable|resume|uninstall|reset --reason TEXT
+                                  OWNER-ONLY maintenance: interactive Terminal + typed confirmation.
+                                  install/disable/uninstall refuse while any test is active.
+                                  Agents never run these; testing permission is not maintenance approval.
   follow --job ID [--seconds 60]  Follow only; never launches or modifies tests
   hold --reason LABEL            Reserve resources for existing unmanaged runs
   release-hold --id ID            Release only after existing runs finish
   cancel --job ID                 Queued jobs only; never kills a running test
   recover --job ID                Mark interrupted job blocked, only after worker AND child exit
-  repair-lock                    Maintenance only: all workers must first be stopped
+  repair-lock                    Maintenance only: refuses while any worker heartbeat is live
 Global: --home PRIVATE_DIRECTORY (default ~/.spashtai-testing)
 Focused completion is never a release pass. Only the canonical runner can issue a signed certificate.
 `;
@@ -33,15 +37,32 @@ try {
   else {
     const home = values.home || defaultHome(), c = new Coordinator(home);
     const print = value => console.log(JSON.stringify(value, null, 2));
-    if (command === 'status') { const s = await c.status(); if (values.markdown) console.log(markdownStatus(s)); else print(s); }
+    if (command === 'status') {
+      const s = await c.status();
+      if (process.platform === 'darwin') {
+        // Read-only launchd view so an unloaded or maintenance-stopped service is visible to every client.
+        try { const o = await serviceOverview(home); s.serviceState = { state: o.state, summary: o.summary };
+          if (o.state !== 'running' && o.state !== 'not-installed') s.diagnostics.push(`SERVICE ${o.state.toUpperCase()}: ${o.summary}`); } catch {}
+      }
+      if (values.markdown) console.log(markdownStatus(s)); else print(s);
+    }
     else if (command === 'submit') print(await c.submit({ root: values.root || process.cwd(), config: values.config, publicKey: values['public-key'], profile: values.profile || 'release', plan: values.plan, owner: values.owner, label: values.label }));
     else if (command === 'hold') print(await c.hold(values.reason));
     else if (command === 'release-hold') print(await c.releaseHold(values.id));
     else if (command === 'cancel') print(await c.cancel(values.job));
     else if (command === 'recover') print(await c.recover(values.job));
-    else if (command === 'repair-lock') print(await repairLock(home));
-    else if (command === 'service') print(await serviceCommand(positionals[1], { home, node: values.node, dryRun: values['dry-run'], ...(values['service-label'] ? { label: values['service-label'] } : {}) }));
-    else if (command === 'work' && (values.service || values.watch)) process.exitCode = await runWorker({ home, mode: values.service ? 'service' : 'watch' });
+    else if (command === 'repair-lock') {
+      const live = workerRecords(home).filter(w => w.health !== 'dead');
+      if (live.length) throw Error(`Refusing repair-lock: worker heartbeat(s) still live (${live.map(w => `${w.pid}/${w.mode}`).join(', ')}). A live worker may own the lock`);
+      print(await repairLock(home));
+    }
+    else if (command === 'service') print(await serviceCommand(positionals[1], { home, node: values.node, dryRun: values['dry-run'], reason: values.reason, ...(values['service-label'] ? { label: values['service-label'] } : {}) }));
+    else if (command === 'work' && values.service) {
+      // Only launchd may start the supervised worker; a hand-started copy would compete with it.
+      if (!String(process.env.XPC_SERVICE_NAME || '').startsWith(LABEL)) throw Error('work --service is the launchd entry point. Reuse the shared worker (service status); use work or work --watch for a terminal worker');
+      process.exitCode = await runWorker({ home, mode: 'service' });
+    }
+    else if (command === 'work' && values.watch) process.exitCode = await runWorker({ home, mode: 'watch' });
     else if (command === 'work') {
       let previous;
       do {

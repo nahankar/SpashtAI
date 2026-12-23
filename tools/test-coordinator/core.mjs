@@ -408,6 +408,7 @@ export function markdownStatus(state) {
   return ['# SpashtAI common test queue', '',
     ...(state.holds.length ? state.holds.map(h => `Hold: ${cell(h.reason)} (${h.id})`) : ['No operator holds.']), '',
     '## Worker availability (not test results)', '',
+    ...(state.serviceState ? [`- Service: ${cell(state.serviceState.state)} — ${cell(state.serviceState.summary)}`] : []),
     ...((state.workers || []).length ? state.workers.map(w => `- Worker ${w.pid} (${w.mode}, ${w.version.slice(0, 12)}, Node ${w.node}): ${w.health}, heartbeat ${w.heartbeatAgeSeconds}s ago, ${w.activity.state}${w.activity.reason ? ' — ' + cell(w.activity.reason) : ''}`) : ['- No worker heartbeat recorded.']),
     ...(state.diagnostics || []).map(d => `- **${cell(d)}**`), '',
     '| Job | Owners | Profile | Commit | Status | Minutes |', '| --- | --- | --- | --- | --- | --- |',

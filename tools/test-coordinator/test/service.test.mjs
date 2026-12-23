@@ -68,8 +68,9 @@ test('supervised worker starts queued work with the submitter environment, never
     assert.ok(s.workers.some(x => x.mode === 'service' && x.health === 'live'));
     assert.deepEqual(s.diagnostics, []);
     assert.ok(!JSON.stringify(s).includes('service-value') && !JSON.stringify(s).includes('submitter-value'));
-    w.kill('SIGTERM'); assert.equal((await w.exited).code, 0);
-    assert.equal((await f.coordinator.status()).workers.length, 0, 'graceful stop removes the heartbeat');
+    // No owner maintenance record: an idle SIGTERM is treated as unexpected (exit 1, launchd restarts it).
+    w.kill('SIGTERM'); assert.equal((await w.exited).code, 1);
+    assert.equal((await f.coordinator.status()).workers.length, 0, 'a handled stop removes the heartbeat');
   } finally { if (old === undefined) delete process.env.COORDINATOR_TEST_PROVIDER; else process.env.COORDINATOR_TEST_PROVIDER = old; }
 });
 

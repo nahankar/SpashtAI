@@ -8,6 +8,10 @@ tests. Identical in-flight submissions join; do not start duplicate suites from 
 Standard root `regression:test` and `voice:test` npm commands submit to the shared queue too; a successful
 submission is not a passed test. Queued jobs are started by the supervised launchd worker (`service status`) when it is
 installed; worker availability is never a test result, and agents must not grant macOS privacy access for it. The worker executes the canonical runner directly. Do not bypass the queue.
+Reuse that worker. Never disable, unload, reinstall, reset, `kill` or `launchctl` it, and never install a
+competing service or label: those are owner-only maintenance actions, and permission to run or fix tests is
+not maintenance approval. Troubleshoot queued jobs with the read-only `service doctor`; if the service is not
+running and your own job is queued, use a one-shot `work` and report the outage to the owner.
 Use your exact clean checkout and private config. The target checkout's canonical runner/policy remains
 authoritative. Focused completion is never a release pass. If the coordinator is not installed, install
 it from a clean committed tooling checkout before scheduling future runs; do not improvise a second queue.

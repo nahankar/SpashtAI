@@ -12,6 +12,13 @@ merges cleanly into current `origin/main` (6e76f00).
 | `42d4201` | First parallel-voice assessment |
 | This documentation commit | Final assessment and this handoff |
 
+**Follow-up: maintenance guards** (branch `claude/worker-maintenance-guards`). The worker was disabled twice
+outside supported tooling on 2026-12-23. Disruptive `service` commands now need owner approval in an
+interactive Terminal plus a reason, refuse while any test is active, and are recorded in a private audit log;
+`service drain`/`resume` and the read-only `service doctor` were added; a stray `SIGTERM` is deferred until the
+running test finishes. See "Owner maintenance" and "Crash versus maintenance" in
+`tools/test-coordinator/README.md`.
+
 The parallel-voice assessment is in [PARALLEL-VOICE-ASSESSMENT.md](PARALLEL-VOICE-ASSESSMENT.md). Verdict:
 **unsafe on current resources; plausibly safe after the specified changes and one approved experiment.**
 Concurrency is not enabled.
@@ -122,8 +129,10 @@ the signed exact-commit/tree attestation or `infra/ec2/deploy.sh`.
 
 ## Known limitations
 
-- **`SIGTERM` stops the service on purpose.** An intentional stop exits 0, which launchd does not restart. Only
-  abnormal exits restart. Use `service status` and `service reset` or `install` to bring it back.
+- **Stops are classified.** With the maintenance guards, a `SIGTERM` is deferred until the running test
+  finishes. It exits 0 only under an owner maintenance record; otherwise 1, so launchd restarts a still-loaded
+  agent. A direct `launchctl bootout`/`disable` unloads it: nothing reloads it automatically, and status shows
+  `SERVICE UNLOADED-UNEXPECTEDLY`. Only the owner runs `service resume`.
 - **The "unmanaged" wait reason is broader than its name.** The worker's process probe also matches a
   *coordinated* job's runner or voice processes, so while another worker's job runs, the service reports
   "Existing unmanaged voice/release processes". This is cosmetic and safe.
@@ -137,7 +146,10 @@ the signed exact-commit/tree attestation or `infra/ec2/deploy.sh`.
 - **Use the common queue** for heavy checks:
   `node "$HOME/.spashtai-testing/spasht-test.mjs" status --markdown`
 - **Join** matching active jobs. Preserve active runs, workers and holds.
-- **Service changes only when idle.** Do not restart, repin or upgrade the service while it owns a job.
+- **Reuse the worker; never disrupt it.** Do not disable, unload, reinstall, reset, `kill` or `launchctl` the
+  worker, and do not install a second service or label. These are owner maintenance actions; ordinary
+  permission to test is not maintenance approval. Troubleshoot with the read-only `service doctor`. If the
+  service is down and your own job is queued, run a one-shot `work` and report the outage to the owner.
 - **Never** grant macOS privacy access, enable voice concurrency or start paid experiments without the owner.
 - **Worker health, queue status, a pushed branch and focused completion are never a release pass.**
   Production requires the complete canonical suite, its valid signed exact-commit/tree pass, and

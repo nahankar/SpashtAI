@@ -6,6 +6,9 @@ Submit with the exact clean checkout, private config, trusted public key and `--
 If the same request is active, follow its job instead of starting another run. Different commits or
 configurations are not interchangeable. Focused checks help development but never authorize deployment.
 
+Reuse the shared unattended worker. Never disable, unload, reinstall, reset, kill or `launchctl` it, or
+install another service: that is owner-only maintenance. Diagnose with the read-only `service doctor`.
+
 Do not interrupt existing unmanaged runs; leave the startup/operator hold in place until they finish.
 Do not launch a second heavy suite outside the queue, stop shared containers, use broad process kills,
 or change another run's branch, database, flags, auth, configuration or evidence.
