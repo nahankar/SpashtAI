@@ -54,6 +54,7 @@ export interface SessionGoalOutcome {
   score?: { value: number | null; threshold: number; basis: string }
 }
 
+export const goalsAvailable = () => apiClient<{ available: boolean }>('/api/goals/availability').then(result => result.available === true)
 export const listGoals = () => apiClient<{ goals: GoalCard[] }>('/api/goals').then(result => result.goals)
 export const createGoal = (input: GoalCriteriaInput) =>
   apiClient<{ id: string }>('/api/goals', { method: 'POST', body: JSON.stringify({ ...input, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }) })

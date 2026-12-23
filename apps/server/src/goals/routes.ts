@@ -20,7 +20,16 @@ async function requireGoals(req: Request, res: Response, next: NextFunction) {
     res.status(403).json({ error: 'Goals is not available', feature: 'goals', code: 'FEATURE_DISABLED' })
   } catch (error) { next(error) }
 }
-goalsRouter.use(requireAuth, requireWorkspaceProduct('goals'), requireGoals)
+goalsRouter.use(requireAuth)
+// Capability checks must succeed while the pilot is off; protected data routes below still deny access.
+goalsRouter.get('/availability', async (req, res, next) => {
+  try {
+    const scope = currentDataScope()
+    const available = (!scope || Boolean(scope.features.goals)) && await isFeatureAccessible('goals', req.user!.userId)
+    res.set('Cache-Control', 'no-store').json({ available })
+  } catch (error) { next(error) }
+})
+goalsRouter.use(requireWorkspaceProduct('goals'), requireGoals)
 
 /** The handlers behind the guards, exported so the HTTP contract can be tested with a stand-in identity. */
 export const goalsApi = Router()

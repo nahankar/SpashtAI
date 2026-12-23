@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useAuth } from '@/hooks/useAuth'
 import { getActiveWorkspace } from '@/workspaces/activeWorkspace'
-import { listGoals } from '@/lib/goals-api'
+import { goalsAvailable, listGoals } from '@/lib/goals-api'
 import { classifyGoalsError, identityKey, isCurrent, visibleState, type GoalsState, type Held } from './goalsIdentity'
 
 /**
@@ -21,16 +21,22 @@ export function useGoals() {
   const [held, setHeld] = useState<Held>({ key, state: { status: 'loading' } })
   const latest = useRef(key)
   latest.current = key
-  const load = useCallback(async (forKey: string) => {
+  const load = useCallback(async (forKey: string, active: () => boolean = () => true) => {
     try {
+      const available = await goalsAvailable()
+      if (!active() || !isCurrent(latest.current, forKey)) return
+      if (!available) {
+        setHeld({ key: forKey, state: { status: 'off' } })
+        return
+      }
       const goals = await listGoals()
-      if (isCurrent(latest.current, forKey)) setHeld({ key: forKey, state: { status: 'ready', goals } })
+      if (active() && isCurrent(latest.current, forKey)) setHeld({ key: forKey, state: { status: 'ready', goals } })
     } catch (error) {
-      if (!isCurrent(latest.current, forKey)) return
+      if (!active() || !isCurrent(latest.current, forKey)) return
       setHeld({ key: forKey, state: classifyGoalsError(error) })
     }
   }, [])
-  useEffect(() => { void load(key) }, [key, load])
+  useEffect(() => { let active = true; void load(key, () => active); return () => { active = false } }, [key, load])
   const refresh = useCallback(() => load(latest.current), [load])
   /** Runs a write; its refresh is skipped when the person or workspace changed while it was in flight. */
   const mutate = useCallback(async <T,>(write: () => Promise<T>): Promise<T> => {

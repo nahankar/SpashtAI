@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { CheckCircle2, Clock, Info, Target } from 'lucide-react'
-import { goalsForSession, type SessionGoalOutcome } from '@/lib/goals-api'
+import { goalsAvailable, goalsForSession, type SessionGoalOutcome } from '@/lib/goals-api'
 import { REASON_TEXT } from '@/lib/goalStatus'
 import { useGoalsIdentityKey } from './useGoals'
 
@@ -23,6 +23,9 @@ export function SessionGoalResult({ sessionId }: { sessionId: string }) {
     let stopped = false
     const check = async () => {
       try {
+        const available = await goalsAvailable()
+        if (stopped || latest.current !== mine) return
+        if (!available) { setHeld(null); return }
         const outcomes = await goalsForSession(sessionId)
         if (stopped || latest.current !== mine) return
         setHeld({ key, sessionId, outcomes })
