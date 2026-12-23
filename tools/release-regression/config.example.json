@@ -3,30 +3,41 @@
   "signingKey": "/private/release-runner/signing-key.pem",
   "productionRoleCheck": { "sshKey": "/private/release-runner/production-ssh.pem" },
   "env": {
-    "BANK_TEST_DATABASE_URL": "postgresql://postgres@127.0.0.1:55441/simple_bank",
-    "WORKSPACE_TEST_DATABASE_URL": "postgresql://postgres@127.0.0.1:55443/postgres",
-    "INVITATION_LIMIT_TEST_DATABASE_URL": "postgresql://postgres@127.0.0.1:55443/spasht_invitation_limits_test",
-    "EMAIL_CODE_TEST_DATABASE_URL": "postgresql://postgres@127.0.0.1:55445/postgres",
-    "REVIEW_TEST_DATABASE_URL": "postgresql://postgres@127.0.0.1:55443/spasht_review_access_test",
+    "BANK_TEST_DATABASE_URL": "postgresql://postgres@127.0.0.1:55491/simple_bank",
+    "WORKSPACE_TEST_DATABASE_URL": "postgresql://postgres@127.0.0.1:55493/postgres",
+    "INVITATION_LIMIT_TEST_DATABASE_URL": "postgresql://postgres@127.0.0.1:55493/spasht_invitation_limits_test",
+    "EMAIL_CODE_TEST_DATABASE_URL": "postgresql://postgres@127.0.0.1:55495/postgres",
+    "REVIEW_TEST_DATABASE_URL": "postgresql://postgres@127.0.0.1:55493/spasht_review_access_test",
     "VTC_STT_BASE_URL": "http://127.0.0.1:8011/v1",
     "VTC_LLM_BASE_URL": "http://127.0.0.1:11434/v1",
     "VTC_TTS_PROVIDER": "macos-say"
   },
   "voice": {
-    "fixtureDatabaseUrl": "postgresql://postgres@127.0.0.1:55446/spashtai_regression_voice",
-    "target": "http://localhost:5173",
-    "api": "http://localhost:4000",
-    "livekit": "ws://localhost:7960",
-    "apiLog": "/private/release-runner/api.log",
-    "agentLog": "/private/release-runner/agent.log",
-    "personal": {
-      "authFile": "/private/release-runner/personal.json",
-      "manualAuthFile": "/private/release-runner/manual-personal.json"
+    "primary": {
+      "target": "http://localhost:5683",
+      "api": "http://localhost:4610",
+      "livekit": "ws://localhost:7940",
+      "apiLog": "/private/release-runner/primary/api.log",
+      "agentLog": "/private/release-runner/primary/agent.log",
+      "personal": {
+        "authFile": "/private/release-runner/primary/personal.json",
+        "manualAuthFile": "/private/release-runner/primary/manual-personal.json"
+      },
+      "organization": {
+        "slug": "release-lab",
+        "authFile": "/private/release-runner/primary/organization.json"
+      }
     },
-    "organization": {
-      "slug": "release-lab",
-      "authFile": "/private/release-runner/organization.json",
-      "manualAuthFile": "/private/release-runner/manual-organization.json"
+    "organizationManual": {
+      "target": "http://localhost:5684",
+      "api": "http://localhost:4620",
+      "livekit": "ws://localhost:7955",
+      "apiLog": "/private/release-runner/organization-manual/api.log",
+      "agentLog": "/private/release-runner/organization-manual/agent.log",
+      "organization": {
+        "slug": "release-lab",
+        "manualAuthFile": "/private/release-runner/organization-manual/manual-organization.json"
+      }
     }
   }
 }

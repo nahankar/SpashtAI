@@ -1,19 +1,22 @@
 import { execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, readFileSync, rmSync } from 'node:fs'
+import { setTimeout as delay } from 'node:timers/promises'
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright'
+import { abortable } from './abortable.js'
 import { AppApi, AttributedError, BlockedError, type AdapterContext, type Check, type ExperienceAdapter } from './adapters/types.js'
 import { InterviewAdapter } from './adapters/interview.js'
 import { ElevateAdapter } from './adapters/elevate.js'
-import { durationMs as pcmDuration } from './audio/pcm.js'
+import { durationMs as pcmDuration, encodeWav } from './audio/pcm.js'
 import { AudioBridge } from './browser/bridge.js'
 import { transcribeUtterance } from './audio/recognition.js'
 import { browserArgs } from './browser/launch.js'
+import { boundedCleanup, cancelledLocalRead } from './browser/cleanup.js'
 import { apiOriginGuard } from './browser/guard.js'
 import { CandidateBrain } from './candidate/brain.js'
 import { getProfile } from './candidate/profiles.js'
 import { between, getScenario, seededRandom } from './candidate/scenarios.js'
-import { streamReply } from './candidate/speech.js'
-import { knownSecrets, type RunConfig } from './config.js'
+import { streamReply, type SpeechStream } from './candidate/speech.js'
+import { assertTargetAllowed, classifyTarget, expectedApiOrigin, knownSecrets, type RunConfig } from './config.js'
 import { ConversationEngine, type StopReason } from './engine/conversation.js'
 import { createChat, createStt, createTts, probe } from './providers/index.js'
 import { Evidence, newRunId } from './report/evidence.js'
@@ -21,7 +24,6 @@ import { classify, LIMITATIONS, renderMarkdown, stats, type FailureSource, type 
 import { redactTraceArchive } from './report/trace.js'
 import { safeUrl } from './redact.js'
 import { inspectStack, type ComponentProvenance } from './provenance.js'
-import { isCancelledRead } from './browser/requestFailure.js'
 
 const TOOL_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version as string
 
@@ -38,6 +40,10 @@ export function createAdapter(experience: RunConfig['experience'], scenario?: st
 }
 
 export async function runSession(cfg: RunConfig): Promise<RunReport> {
+  const targetKind = classifyTarget(cfg.targetUrl)
+  assertTargetAllowed(targetKind, cfg.allowProduction === true)
+  const apiUrl = expectedApiOrigin(cfg.apiUrl, targetKind, cfg.allowProduction === true)
+  cfg = { ...cfg, targetKind, apiUrl }
   const secrets = knownSecrets()
   const runId = newRunId()
   const evidence = new Evidence(cfg.outputDir, runId, secrets)
@@ -49,6 +55,7 @@ export async function runSession(cfg: RunConfig): Promise<RunReport> {
   const missing: string[] = []
   const artifacts: RunReport['artifacts'] = []
   const checks: Check[] = []
+  const partialReplies = new Map<number, SpeechStream['partial']>()
   const adapter = createAdapter(cfg.experience, cfg.scenario)
   const stt = createStt(cfg.providers.stt)
   const tts = createTts(cfg.providers.tts)
@@ -84,27 +91,53 @@ export async function runSession(cfg: RunConfig): Promise<RunReport> {
   let context: BrowserContext | null = null
   let page: Page | null = null
   let engine: ConversationEngine | null = null
-  let interrupt: ((reason: StopReason) => void) | null = null
+  const lifetime = new AbortController()
+  const runStep = <T>(work: Promise<T>) => abortable(work, lifetime.signal)
+  const bridge = new AudioBridge(evidence, { endSilenceMs: 900, thresholdDb: -48, minSpeechMs: 120 })
+  let unsubscribe: (() => void) | undefined
+  let conversationRunning = false
+  let operatorGrace: ReturnType<typeof setTimeout> | undefined
+  let browserClose: Promise<void> | undefined
+  const closeBrowser = () => {
+    if (!browser) return Promise.resolve()
+    return browserClose ??= browser.close().catch(error => {
+      evidence.event('tool', 'browser_close_error', { error: String(error) })
+      throw error
+    })
+  }
+  const abortBrowser = (detail: string) => {
+    lifetime.abort(new Error(detail))
+    void closeBrowser().catch(() => undefined)
+  }
   const onInterrupt = (reason: StopReason) => {
-    if (interrupt) { interrupt(reason); return }
+    if (lifetime.signal.aborted) return
     evidence.event('tool', reason.kind === 'timeout' ? 'whole_run_timeout' : 'interrupted_by_operator', { detail: reason.detail })
-    stop ??= reason
-    void browser?.close().catch(() => undefined)
+    if (!stop || (stop.kind !== 'error' && stop.kind !== 'cancelled')) stop = reason
+    engine?.stop(reason)
+    bridge.stop()
+    // Let an operator interruption try the normal UI end path without waiting out verification.
+    if (reason.kind === 'cancelled' && conversationRunning) operatorGrace = setTimeout(() => abortBrowser(reason.detail), 3000)
+    else abortBrowser(reason.detail)
   }
   const onSignal = () => onInterrupt({ kind: 'cancelled', detail: 'operator interrupted the run (SIGINT/SIGTERM)' })
   process.once('SIGINT', onSignal); process.once('SIGTERM', onSignal)
-  const watchdog = setTimeout(() => onInterrupt({ kind: 'timeout', detail: `whole run exceeded ${Math.round(cfg.runTimeoutMs / 60_000)} min (setup, conversation, ending and verification)` }), cfg.runTimeoutMs)
-  const bridge = new AudioBridge(evidence, { endSilenceMs: 900, thresholdDb: -48, minSpeechMs: 120 })
+  const watchdog = setTimeout(() => onInterrupt({ kind: 'timeout', detail: `whole run exceeded ${cfg.runTimeoutMs / 1000} s (setup, conversation, ending and verification)` }), cfg.runTimeoutMs)
 
   const report = (): RunReport => {
-    const verdict = classify({ blocked: blocked ?? originViolation ?? undefined, blockedSource, stop, stopSource, finish, checks })
     const turns = engine?.turns ?? []
+    const audioErrors = turns.filter(t => t.audioError !== undefined)
+    const reportChecks: Check[] = [...checks, ...audioErrors.map(t => ({
+      name: 'candidate_audio_stream_completed', status: 'failed' as const, required: true, basis: 'tool' as const, area: 'live-audio' as const,
+      detail: evidence.sanitize(`turn ${t.turn}: ${t.audioError}`),
+    }))]
+    const reportStop = stop && { ...stop, detail: evidence.sanitize(stop.detail) }
+    const verdict = classify({ blocked: audioErrors.length ? undefined : blocked ?? originViolation ?? undefined, blockedSource, stop: reportStop, stopSource, finish, checks: reportChecks })
     return {
       runId, outcome: verdict.outcome, outcomeReasons: verdict.reasons, failureSources: verdict.sources, application,
       interviewMode: adapter.mode?.(), atStop, startedAt, endedAt: new Date().toISOString(),
       durationMs: Date.now() - evidence.t0, target: safeUrl(cfg.targetUrl), targetKind: cfg.targetKind, workspace: cfg.workspace ?? 'Personal', experience: cfg.experience,
       scenario: scenario.id, profile: profile.id, tool: { version: TOOL_VERSION, ...gitInfo() }, providers, identifiers: adapter.identifiers(),
-      stop, finish, checks, turns,
+      stop: reportStop, finish, checks: reportChecks, turns,
       independentTranscript: (engine?.transcripts ?? []).sort((a, b) => a.startEpoch - b.startEpoch).map(t => ({ id: t.id, tMs: evidence.rel(t.startEpoch), text: t.text, ...(t.error ? { error: t.error } : {}) })),
       timings: {
         'SpashtAI speech end → candidate audio start': stats(turns.map(t => t.responseGapMs)),
@@ -125,41 +158,44 @@ export async function runSession(cfg: RunConfig): Promise<RunReport> {
       ['speech synthesis', cfg.providers.tts.baseUrl, cfg.providers.tts.apiKey, cfg.providers.tts.provider === 'openai-compatible'],
     ] as const) {
       if (!enabled) continue
-      const p = await probe(base, key)
+      const p = await runStep(probe(base, key))
       evidence.event('tool', 'provider_probe', { provider: name, ok: p.ok, detail: p.detail })
       if (!p.ok) throw new BlockedError(`${name} provider at ${base} is unreachable (${p.detail})`)
     }
 
-    browser = await chromium.launch({ headless: !cfg.headed, channel: cfg.browserChannel, args: browserArgs({ muteSpeakers: cfg.muteSpeakers }) })
-    context = await browser.newContext({
-      storageState: cfg.authFile, viewport: { width: 1360, height: 900 },
+    const launchedBrowser = await runStep(chromium.launch({ headless: !cfg.headed, channel: cfg.browserChannel, args: browserArgs({ muteSpeakers: cfg.muteSpeakers }) }).then(launched => {
+      browser = launched
+      if (lifetime.signal.aborted) void closeBrowser().catch(() => undefined)
+      return launched
+    }))
+    context = await runStep(launchedBrowser.newContext({
+      storageState: cfg.authFile, viewport: { width: 1360, height: 900 }, serviceWorkers: 'block',
       ...(cfg.video ? { recordVideo: { dir: evidence.path('browser'), size: { width: 1360, height: 900 } } } : {}),
-    })
-    await context.route('**/*', apiOriginGuard(cfg, origin => {
-      // A local frontend bound to another (possibly production) API invalidates the run: block, never continue.
-      originViolation ??= `frontend sent an app request to ${origin}${cfg.apiUrl ? ` instead of ${new URL(cfg.apiUrl).origin}` : ' (non-local API from a local target)'}; request refused. Fix the frontend API binding (VITE_API_BASE_URL).`
+    }))
+    await runStep(context.route('**/*', apiOriginGuard(cfg, origin => {
+      originViolation ??= `frontend sent an app request to ${origin} instead of ${apiUrl}; request refused. Fix the frontend API binding (VITE_API_BASE_URL).`
       errors.push(`Refused app request to unexpected API origin ${origin}`)
       engine?.stop({ kind: 'error', detail: 'API origin violation' })
-    }))
-    await context.grantPermissions(['microphone'], { origin: new URL(cfg.targetUrl).origin })
-    if (cfg.trace) await context.tracing.start({ screenshots: cfg.traceFull, snapshots: cfg.traceFull, sources: false })
-    await bridge.install(context)
-    page = await context.newPage()
-    bridge.page = page
+    })))
+    await runStep(context.grantPermissions(['microphone'], { origin: new URL(cfg.targetUrl).origin }))
+    if (cfg.trace) await runStep(context.tracing.start({ screenshots: cfg.traceFull, snapshots: cfg.traceFull, sources: false }))
+    await runStep(bridge.install(context))
+    page = await runStep(context.newPage())
+    bridge.attach(page)
     page.on('console', msg => { if (msg.type() === 'error') errors.push(evidence.sanitize(`console: ${msg.text()}`)) })
     page.on('pageerror', err => errors.push(evidence.sanitize(`pageerror: ${err.message}`)))
     // Media elements routinely abort range requests while seeking; those are not errors.
     page.on('requestfailed', req => {
       if (/livekit|rtc/.test(req.url())) return
       const failure = req.failure()?.errorText ?? ''
-      if (isCancelledRead(req.method(), failure)) {
+      if (cancelledLocalRead(req.method(), req.url(), failure, [new URL(cfg.targetUrl).origin, new URL(apiUrl).origin])) {
         evidence.event('browser', 'read_request_cancelled', { method: req.method(), url: safeUrl(req.url()), failure })
       } else errors.push(evidence.sanitize(`requestfailed: ${req.method()} ${safeUrl(req.url())} ${failure}`))
     })
     page.on('response', res => { if (res.status() >= 500) errors.push(evidence.sanitize(`HTTP ${res.status()} ${res.request().method()} ${safeUrl(res.url())}`)) })
     let shot = 0
     const ctx: AdapterContext = {
-      page, context, evidence, bridge, cfg, api: new AppApi(page, context, cfg.workspace),
+      page, context, evidence, bridge, cfg, api: new AppApi(page, context, apiUrl, cfg.workspace),
       transcribe: async pcm => (await transcribeUtterance(stt, pcm)).text,
       screenshot: async name => {
         const file = `screenshots/${String(++shot).padStart(2, '0')}-${name}.png`
@@ -169,10 +205,8 @@ export async function runSession(cfg: RunConfig): Promise<RunReport> {
 
     engine = new ConversationEngine({
       now: () => Date.now(),
-      sleep: (ms, signal) => new Promise((resolve, reject) => {
-        if (signal?.aborted) return reject(signal.reason)
-        const timer = setTimeout(resolve, ms)
-        signal?.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason) }, { once: true })
+      sleep: (ms, signal) => delay(ms, undefined, { signal }).catch(error => {
+        throw signal?.aborted ? signal.reason : error
       }),
       transcribe: async (u, signal) => {
         const result = await transcribeUtterance(stt, u.pcm, signal)
@@ -183,16 +217,22 @@ export async function runSession(cfg: RunConfig): Promise<RunReport> {
       commit: (heard, spoken) => brain.commit(heard, spoken),
       synthesize: async (text, turn, signal) => {
         const stream = streamReply(tts, text, scenario, rand, signal)
+        partialReplies.set(turn, stream.partial)
         const iterator = stream.chunks[Symbol.asyncIterator]()
         const first = await iterator.next()
         if (first.done) throw new Error('Speech synthesis produced no audio')
         const audio = (async function* () {
-          yield first.value
-          for (let next = await iterator.next(); !next.done; next = await iterator.next()) yield next.value
+          try {
+            yield first.value
+            for (let next = await iterator.next(); !next.done; next = await iterator.next()) yield next.value
+          } finally {
+            await iterator.return?.()
+          }
         })()
         const meta = stream.done.then(reply => {
           const file = `audio/candidate-${String(turn).padStart(3, '0')}.wav`
           evidence.writeBinary(file, reply.wav)
+          partialReplies.delete(turn)
           return { file, durationMs: Math.round(pcmDuration(reply.pcm)), chunks: reply.pieces.length, insertedPausesMs: reply.insertedPausesMs, measuredPausesMs: reply.measuredPausesMs }
         })
         return { audio, meta }
@@ -223,32 +263,26 @@ export async function runSession(cfg: RunConfig): Promise<RunReport> {
     })
     const eng = engine
     adapter.attach?.(eng)
-    interrupt = (reason: StopReason) => {
-      evidence.event('tool', reason.kind === 'timeout' ? 'whole_run_timeout' : 'interrupted_by_operator', { detail: reason.detail })
-      if (!stop || stop.kind === 'natural' || stop.kind === 'plan_complete') stop = reason
-      eng.stop(reason)
-      // Pending browser steps (setup, ending, verification) cannot hang past the bound: closing rejects them.
-      if (reason.kind === 'timeout') void browser?.close().catch(() => undefined)
-    }
-    bridge.on({ speechStart: s => eng.onSpeechStart(s.epochMs), utterance: u => eng.onUtterance(u) })
+    unsubscribe = bridge.on({ speechStart: s => eng.onSpeechStart(s.epochMs), utterance: u => eng.onUtterance(u) })
 
-    try {
-      await adapter.prepare(ctx)
-      evidence.event('tool', 'conversation_started')
-      stop = await eng.run()
-      evidence.event('tool', 'conversation_stopped', { ...stop, candidateTurns: eng.spokenTurns, candidateThinksComplete: eng.candidateThinksComplete })
-      try { await ctx.page.locator('body').innerText().then(t => evidence.writeText('browser/page-text-at-stop.txt', t)) } catch { /* diagnostic only */ }
-      finish = await adapter.finish(ctx, stop, eng)
-      evidence.event('tool', 'session_finish', finish)
-    } finally { /* signal handlers and the watchdog cover the whole run (installed below) */ }
+    await runStep(adapter.prepare(ctx))
+    evidence.event('tool', 'conversation_started')
+    conversationRunning = true
+    try { stop = await eng.run() } finally { conversationRunning = false }
+    evidence.event('tool', 'conversation_stopped', { ...stop, candidateTurns: eng.spokenTurns, candidateThinksComplete: eng.candidateThinksComplete })
+    lifetime.signal.throwIfAborted()
+    try { await runStep(ctx.page.locator('body').innerText()).then(t => evidence.writeText('browser/page-text-at-stop.txt', t)) } catch { /* diagnostic only */ }
+    lifetime.signal.throwIfAborted()
+    finish = await runStep(adapter.finish(ctx, stop, eng))
+    evidence.event('tool', 'session_finish', finish)
 
     for (const t of eng.turns) if (t.candidateStartEpoch && t.candidateEndEpoch) t.micTrackVoicedMs = bridge.voicedMs('mic', t.candidateStartEpoch, t.candidateEndEpoch + 300)
-    atStop = stopState(eng, bridge, evidence, await bridge.micState())
+    atStop = stopState(eng, bridge, evidence, await runStep(bridge.micState()))
     stopSource = attributeStop(stop, eng, originViolation)
     for (const c of liveAudioChecks(eng, bridge.incomingStreamCount(), stop)) checks.push(c)
     if (stop?.kind !== 'natural' && stop?.kind !== 'plan_complete') missing.push('The session did not reach its natural (or, for manual scenarios, planned) end before the tool stopped; completion-dependent evidence may be partial.')
 
-    for (const c of await adapter.verify(ctx, eng)) checks.push(c)
+    for (const c of await runStep(adapter.verify(ctx, eng))) checks.push(c)
   } catch (error) {
     if (error instanceof BlockedError) blocked = error.message
     else if (stop?.kind === 'timeout' || stop?.kind === 'cancelled') {
@@ -262,42 +296,76 @@ export async function runSession(cfg: RunConfig): Promise<RunReport> {
       if (error instanceof AttributedError) stopSource = error.source
     }
     evidence.event('tool', blocked ? 'blocked' : 'run_error', { message: blocked ?? (error instanceof Error ? error.message : String(error)) })
-    if (page) await page.screenshot({ path: evidence.path('screenshots/99-failure.png'), fullPage: true }).catch(() => undefined)
+    if (page && !lifetime.signal.aborted) await runStep(page.screenshot({ path: evidence.path('screenshots/99-failure.png'), fullPage: true, timeout: 2000 })).catch(failure => {
+      missing.push(`Failure screenshot unavailable: ${evidence.sanitize(String(failure))}`)
+    })
   } finally {
-    clearTimeout(watchdog)
-    process.off('SIGINT', onSignal); process.off('SIGTERM', onSignal)
     engine?.stop({ kind: 'cancelled', detail: 'run finished' })
+    bridge.stop()
+    if (lifetime.signal.aborted || stop?.kind === 'cancelled') unsubscribe?.()
     bridge.flush()
-    await engine?.settleLate(20_000)
-    if (page) {
-      const state = await bridge.state()
-      if (state) evidence.writeJson('browser/audio-state.json', state)
-      await page.evaluate(() => (window as any).__vtc?.release()).catch(() => undefined)
+    unsubscribe?.()
+    if (engine && !lifetime.signal.aborted && stop?.kind !== 'cancelled') {
+      await engine.settleLate(20_000, lifetime.signal).catch(error => {
+        missing.push(`Late recognition was interrupted: ${evidence.sanitize(String(error))}`)
+      })
     }
-    const audio = bridge.writeEvidence()
-    for (const f of audio.files) artifacts.push({ file: f.file, description: f.kind === 'incoming' ? `SpashtAI audio as received by the browser (${f.label}, 16 kHz mono, ${(f.durationMs / 1000).toFixed(1)} s)` : `the app's microphone track as the app captured it — candidate speech, silent while the app disabled it (${f.label}, 16 kHz mono)` })
-    if (audio.stereo) artifacts.push({ file: audio.stereo, description: 'combined conversation aligned to run start: left = SpashtAI (received), right = candidate (app mic track), 16 kHz' })
-    else missing.push('No audio streams were captured.')
-    artifacts.push({ file: 'audio/candidate-NNN.wav', description: 'synthesized candidate utterances exactly as sent to the virtual microphone' })
-    artifacts.push({ file: 'audio/app-utterance-NNN.wav', description: 'each detected SpashtAI utterance, as sent to speech recognition' })
+    let cleanupFailed = false
+    const cleanupStep = async <T>(name: string, work: () => Promise<T>) => {
+      try { return await boundedCleanup(name, work) }
+      catch (error) {
+        cleanupFailed = true
+        const detail = evidence.sanitize(String(error))
+        missing.push(`${name}: ${detail}`)
+        evidence.event('tool', 'cleanup_step_error', { name, detail })
+      }
+    }
     try {
-      if (context && cfg.trace) {
+      if (page && !page.isClosed() && !lifetime.signal.aborted) {
+        const state = await cleanupStep('Browser audio state unavailable', () => bridge.state())
+        if (state) evidence.writeJson('browser/audio-state.json', state)
+        await cleanupStep('Browser audio release incomplete', () => page!.evaluate(() => (window as any).__vtc?.release()))
+      }
+      const audio = bridge.writeEvidence()
+      for (const f of audio.files) artifacts.push({ file: f.file, description: f.kind === 'incoming' ? `SpashtAI audio as received by the browser (${f.label}, 16 kHz mono, ${(f.durationMs / 1000).toFixed(1)} s)` : `the app's microphone track as the app captured it — candidate speech, silent while the app disabled it (${f.label}, 16 kHz mono)` })
+      if (audio.stereo) artifacts.push({ file: audio.stereo, description: 'combined conversation aligned to run start: left = SpashtAI (received), right = candidate (app mic track), 16 kHz' })
+      else missing.push('No audio streams were captured.')
+      for (const [turn, partial] of partialReplies) {
+        const pcm = partial()
+        if (!pcm.samples.length) continue
+        const file = `audio/candidate-${String(turn).padStart(3, '0')}-partial.wav`
+        evidence.writeBinary(file, encodeWav(pcm))
+        artifacts.push({ file, description: 'partial synthesized candidate audio; not proof of delivery to the app microphone' })
+      }
+      artifacts.push({ file: 'audio/candidate-NNN.wav', description: 'complete synthesized candidate utterances; app microphone tracks show actual delivery' })
+      artifacts.push({ file: 'audio/app-utterance-NNN.wav', description: 'each detected SpashtAI utterance, as sent to speech recognition' })
+      if (context && cfg.trace && !lifetime.signal.aborted) {
         const tracePath = evidence.path('browser/trace.zip')
+        const trace = context.tracing.stop({ path: tracePath })
         try {
-          await context.tracing.stop({ path: tracePath })
+          await boundedCleanup('Trace export', () => trace)
           const changed = redactTraceArchive(tracePath, secrets)
           evidence.event('tool', 'trace_redacted', { entriesChanged: changed })
           artifacts.push({ file: 'browser/trace.zip', description: `Playwright trace (actions and network${cfg.traceFull ? ', screencast, DOM snapshots' : ''}) with tokens redacted; open with \`npx playwright show-trace\`` })
         } catch (e) {
-          // An unredacted trace contains live tokens: never keep it.
+          cleanupFailed = true
+          // A timed-out trace export can still finish later; discard that copy too.
           rmSync(tracePath, { force: true })
+          void trace.then(() => rmSync(tracePath, { force: true }), () => undefined).catch(error => {
+            evidence.event('tool', 'late_trace_discard_error', { error: String(error) })
+          })
           missing.push(`trace discarded (could not be saved and redacted: ${e instanceof Error ? e.message : e})`)
         }
       }
     } finally {
-      await context?.close().catch(() => undefined)
-      await browser?.close().catch(() => undefined)
+      if (context && !browserClose) await cleanupStep('Browser context close incomplete', () => context!.close())
+      await cleanupStep('Browser close incomplete', closeBrowser)
+      clearTimeout(operatorGrace)
+      clearTimeout(watchdog)
+      process.off('SIGINT', onSignal); process.off('SIGTERM', onSignal)
     }
+    checks.push({ name: 'browser_cleanup_completed', status: cleanupFailed ? 'failed' : 'passed', required: true, basis: 'tool',
+      detail: cleanupFailed ? 'One or more cleanup operations failed or exceeded their individual 5 s deadline' : 'Browser evidence finalized and context/browser closed within their individual 5 s deadlines' })
     if (cfg.video) artifacts.push({ file: 'browser/*.webm', description: 'browser video — contains NO audio' })
   }
 

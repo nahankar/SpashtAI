@@ -1,10 +1,10 @@
 import { navigateProduct } from '../browser/navigation.js'
+import { LocalRecoveryProbe } from './local-recovery-probe.js'
 import type { ConversationEngine, StopReason } from '../engine/conversation.js'
 import { activateAudio } from './interview.js'
 import { verifyBrowserPlayback, verifySavedRecording } from '../recording.js'
 import { AttributedError, BlockedError, pollUntil, wordRecall, type AdapterContext, type Check, type ExperienceAdapter } from './types.js'
-
-interface Turn { role?: string; speaker?: string; text?: string; content?: string }
+import { MIN_SAVED_REPLY_RECALL, savedLearnerText, savedReplyRecall, waitForSavedElevateTurns, type SavedElevateTurn } from './elevate-transcript.js'
 
 /**
  * Elevate has no in-UI "exercise complete" signal: the coach announces the wrap-up by voice and the learner
@@ -16,11 +16,18 @@ export class ElevateAdapter implements ExperienceAdapter {
   private sessionId: string | null = null
   private sessionName = ''
   private engine: ConversationEngine | null = null
+  private readonly recoveryProbe = new LocalRecoveryProbe()
+
+  async afterCandidateTurn(ctx: AdapterContext, turn: number) {
+    await this.recoveryProbe.afterSpeech(ctx, turn)
+    return { action: 'continue' as const }
+  }
 
   identifiers() { return { sessionId: this.sessionId, sessionName: this.sessionName } }
   attach(engine: ConversationEngine) { this.engine = engine }
 
   async prepare(ctx: AdapterContext): Promise<void> {
+    this.recoveryProbe.prepare(ctx, 'elevate')
     const { page, evidence, cfg } = ctx
     page.on('request', req => {
       if (req.method() !== 'POST' || !/\/sessions$/.test(new URL(req.url()).pathname) || this.sessionId) return
@@ -100,7 +107,7 @@ export class ElevateAdapter implements ExperienceAdapter {
   }
 
   async verify(ctx: AdapterContext, engine: ConversationEngine): Promise<Check[]> {
-    const checks: Check[] = []
+    const checks: Check[] = this.recoveryProbe.checks()
     const add = (c: Check) => { checks.push(c); ctx.evidence.event('verify', c.name, { status: c.status, required: c.required, basis: c.basis, area: c.area, detail: c.detail }) }
     // The results view opens on Playback after Leave: verify the browser player before navigating away.
     add(await verifyBrowserPlayback(ctx.page))
@@ -117,19 +124,18 @@ export class ElevateAdapter implements ExperienceAdapter {
     if (first.session) ctx.evidence.writeJson('app-elevate-session.json', first.session)
     add({ name: 'session_ended', status: first.session?.endedAt ? 'passed' : 'failed', required: true, basis: 'api', area: 'app-data', detail: first.session?.endedAt ? `endedAt ${first.session.endedAt}` : `HTTP ${first.status}; no endedAt` })
 
-    const turns = await pollUntil(async () => {
-      const r = await ctx.api.get<{ turns?: Turn[] } | Turn[]>(`/sessions/${encodeURIComponent(id)}/turns`)
-      const list = Array.isArray(r.body) ? r.body : r.body?.turns ?? []
-      return list.length ? list : null
-    }, Math.min(ctx.cfg.verifyTimeoutMs, 60_000), 5000) ?? []
+    const spokenTurns = engine.turns.filter(t => t.spoken)
+    const turns = await waitForSavedElevateTurns(async () => {
+      const r = await ctx.api.get<{ turns?: SavedElevateTurn[] } | SavedElevateTurn[]>(`/sessions/${encodeURIComponent(id)}/turns`)
+      return Array.isArray(r.body) ? r.body : r.body?.turns ?? []
+    }, spokenTurns.map(t => t.spoken!), Math.min(ctx.cfg.verifyTimeoutMs, 60_000))
     ctx.evidence.writeJson('app-elevate-turns.json', turns)
-    const userTurns = turns.filter(t => /user/i.test(t.role ?? t.speaker ?? '')).map(t => t.text ?? t.content ?? '')
+    const userTurns = savedLearnerText(turns)
     const userText = userTurns.join(' ')
     add({ name: 'transcript_saved', status: userText.trim() ? 'passed' : 'failed', required: true, basis: 'api', area: 'app-data', detail: `${turns.length} saved turn(s), ${userTurns.length} from the learner; learner text ${userText.trim() ? 'present' : 'missing'}` })
     // Per reply: did each thing the candidate said end up in the saved transcript? (The Northwind failure mode.)
-    const spokenTurns = engine.turns.filter(t => t.spoken)
-    for (const t of spokenTurns) t.savedRecall = Math.max(0, ...userTurns.map(u => wordRecall(t.spoken!, u)))
-    const missing = spokenTurns.filter(t => (t.savedRecall ?? 0) < 0.3)
+    for (const t of spokenTurns) t.savedRecall = Math.max(0, ...userTurns.map(u => savedReplyRecall(t.spoken!, u)))
+    const missing = spokenTurns.filter(t => (t.savedRecall ?? 0) < MIN_SAVED_REPLY_RECALL)
     add({ name: 'saved_transcript_covers_spoken_replies', status: spokenTurns.length && !missing.length ? 'passed' : 'failed', required: true, basis: 'api', area: 'app-data',
       detail: `${spokenTurns.length - missing.length}/${spokenTurns.length} spoken replies found in ${userTurns.length} saved learner turn(s)` + (missing.length
         ? `; potentially missing: ${missing.map(t => `turn ${t.turn} (${Math.round((t.savedRecall ?? 0) * 100)}% match, ${((t.micTrackVoicedMs ?? 0) / 1000).toFixed(1)} s voiced on the app mic track)`).join(', ')}` : '') })

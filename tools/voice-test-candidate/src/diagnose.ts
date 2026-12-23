@@ -61,7 +61,7 @@ export async function diagnoseTransport(opts: { outputDir: string; headed?: bool
     const utterances: Utterance[] = []
     bridge.on({ utterance: u => utterances.push(u) })
     const page = await context.newPage()
-    bridge.page = page
+    bridge.attach(page)
     await page.goto(url)
     await page.click('#go')
     await page.waitForFunction(() => document.getElementById('log')?.textContent === 'connected', null, { timeout: 15_000 })

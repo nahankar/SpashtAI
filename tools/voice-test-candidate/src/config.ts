@@ -13,7 +13,8 @@ export interface ProviderConfig {
 export interface RunConfig {
   targetUrl: string
   targetKind: TargetKind
-  apiUrl?: string
+  apiUrl: string
+  allowProduction?: boolean
   /** LiveKit the stack is expected to use (provenance: which agent worker serves it). */
   livekitUrl?: string
   /** Declared application checkout for remote/containerized targets (recorded as declared, never verified). */
@@ -75,6 +76,18 @@ export function assertTargetAllowed(kind: TargetKind, allowProduction: boolean):
   if (kind === 'production' && !allowProduction) {
     throw new Error('Target looks like production. Re-run with --allow-production only if you intend to start a real production session.')
   }
+}
+
+export function expectedApiOrigin(value: string | undefined, targetKind: TargetKind, allowProduction = false, env = process.env): string {
+  if (!value) throw new Error('Expected API is required: set --api-url or VTC_API_URL.')
+  const url = URL.canParse(value) ? new URL(value) : null
+  if (!url || !/^https?:\/\//i.test(value) || url.username || url.password || url.search || url.hash) {
+    throw new Error('Expected API must be an absolute HTTP(S) URL without credentials, queries or fragments.')
+  }
+  const kind = classifyTarget(url.origin, env)
+  if (targetKind === 'local' && kind !== 'local') throw new Error('A local target requires a local expected API.')
+  assertTargetAllowed(kind, allowProduction)
+  return url.origin
 }
 
 export function providerConfig(env: NodeJS.ProcessEnv = process.env, overrides: Partial<Record<string, string>> = {}): ProviderConfig {

@@ -5,7 +5,7 @@ import { resolve } from 'node:path'
 import { spawn } from 'node:child_process'
 import { parseArgs } from 'node:util'
 import { chromium } from 'playwright'
-import { assertTargetAllowed, boundedNumber, classifyTarget, knownSecrets, loadLocalEnv, providerConfig } from './config.js'
+import { assertTargetAllowed, boundedNumber, classifyTarget, expectedApiOrigin, knownSecrets, loadLocalEnv, providerConfig } from './config.js'
 import { getScenario, SCENARIOS } from './candidate/scenarios.js'
 import { navigateProduct } from './browser/navigation.js'
 import { accessItems, httpOk, inspectStack, providerItems, readLog, registrationItem, stackSummary, targetingItems, type PreflightItem } from './preflight.js'
@@ -27,6 +27,7 @@ Options
                           (default VTC_MANUAL_AUTH_FILE or .auth/manual-<host>_<port>.json)
   --experience both|interview|elevate   default scenario set (both)
   --scenario <id>         run only these scenarios (repeatable); see 'npm run vtc -- scenarios'
+  --fail-fast             stop after the first scenario without a confirmed pass
   --max-minutes <n>       conversation bound per scenario (0.1–20, default 8; manual Interview and Elevate 12)
   --verify-timeout <s>    result wait per scenario (1–600, default 120)
   --run-timeout <min>     whole-scenario bound passed to the run (1–120, default derived)
@@ -60,14 +61,14 @@ function options(argv: string[]) {
     'auth-file': { type: 'string' }, 'manual-auth-file': { type: 'string' }, output: { type: 'string' }, experience: { type: 'string' },
     scenario: { type: 'string', multiple: true }, 'max-minutes': { type: 'string' }, 'verify-timeout': { type: 'string' }, 'run-timeout': { type: 'string' },
     'agent-log': { type: 'string' }, 'api-log': { type: 'string' }, 'app-source': { type: 'string' }, 'browser-channel': { type: 'string' },
-    'allow-production': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+    'allow-production': { type: 'boolean' }, 'fail-fast': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
   } })
 }
 
 export interface WorkflowSettings {
   command: string; target: string; api: string; livekit: string; workspace?: string; auth: string; manualAuth: string
   output: string; scenarios: string[]; maxMinutes?: number; verifyTimeout: number; runTimeout?: number
-  allowProduction: boolean; logs: { api?: string; agent?: string }; appSource?: string; channel?: string
+  allowProduction: boolean; failFast: boolean; logs: { api?: string; agent?: string }; appSource?: string; channel?: string
 }
 
 export function defaultMaxMinutes(scenario: string): number {
@@ -81,16 +82,17 @@ export function settings(argv: string[], env: NodeJS.ProcessEnv = process.env, c
   const command = values.help ? 'help' : positionals[0] ?? 'preflight'
   if (!['preflight', 'test', 'help'].includes(command)) throw new Error(`Unknown command "${command}". Use preflight, test or help.`)
   const target = values.target ?? env.VTC_TARGET_URL ?? 'http://localhost:5173'
-  const api = values['api-url'] ?? env.VTC_API_URL ?? 'http://localhost:4000'
+  const expectedApi = values['api-url'] ?? env.VTC_API_URL ?? 'http://localhost:4000'
   const livekit = values['livekit-url'] ?? env.VTC_LIVEKIT_URL ?? 'ws://localhost:7880'
   const allowProduction = Boolean(values['allow-production'])
-  for (const endpoint of [target, api, livekit]) {
+  for (const endpoint of [target, expectedApi, livekit]) {
     const u = new URL(endpoint)
     // Credential-bearing URLs must never be accepted or persisted in evidence.
     if (u.username || u.password || u.search || u.hash) throw new Error('Use endpoint URLs without credentials, queries or fragments')
     assertTargetAllowed(classifyTarget(endpoint), allowProduction)
     if (classifyTarget(endpoint) !== 'local' && !allowProduction) throw new Error('Workflow defaults to local services; remote use needs explicit authorization and --allow-production')
   }
+  const api = expectedApiOrigin(expectedApi, classifyTarget(target, env), allowProduction, env)
   const output = resolve(cwd, values.output ?? 'runs')
   const runs = resolve(cwd, 'runs')
   if (output !== runs && !output.startsWith(runs + '/')) throw new Error('Workflow evidence must stay under the ignored tool runs directory')
@@ -101,14 +103,15 @@ export function settings(argv: string[], env: NodeJS.ProcessEnv = process.env, c
   const host = new URL(target)
   const hostKey = `${host.hostname}_${host.port || (host.protocol === 'https:' ? '443' : '80')}`
   return {
-    command, target, api, livekit, workspace: values.workspace ?? env.VTC_WORKSPACE,
+    command, target, api, livekit, workspace: (values.workspace ?? env.VTC_WORKSPACE) || undefined,
     auth: resolve(cwd, values['auth-file'] ?? env.VTC_AUTH_FILE ?? `.auth/${hostKey}.json`),
     manualAuth: resolve(cwd, values['manual-auth-file'] ?? env.VTC_MANUAL_AUTH_FILE ?? `.auth/manual-${hostKey}.json`),
     output, scenarios,
     maxMinutes: values['max-minutes'] !== undefined ? boundedNumber(values['max-minutes'], 'max-minutes', 0.1, 20) : undefined,
     verifyTimeout: boundedNumber(values['verify-timeout'] ?? 120, 'verify-timeout', 1, 600),
     runTimeout: values['run-timeout'] !== undefined ? boundedNumber(values['run-timeout'], 'run-timeout', 1, 120) : undefined,
-    allowProduction, logs: { api: values['api-log'] ?? env.VTC_API_LOG, agent: values['agent-log'] ?? env.VTC_AGENT_LOG },
+    allowProduction, failFast: values['fail-fast'] === true,
+    logs: { api: values['api-log'] ?? env.VTC_API_LOG, agent: values['agent-log'] ?? env.VTC_AGENT_LOG },
     appSource: values['app-source'] ?? env.VTC_APP_SOURCE, channel: values['browser-channel'],
   }
 }
@@ -117,7 +120,7 @@ export function authFor(s: WorkflowSettings, scenario: string): string {
   return getScenario(scenario).interviewMode === 'manual' ? s.manualAuth : s.auth
 }
 
-async function preflight(s: WorkflowSettings, record: (item: PreflightItem) => void): Promise<boolean> {
+async function preflight(s: WorkflowSettings, record: (item: PreflightItem) => void) {
   const local = classifyTarget(s.target) === 'local'
   const app = await httpOk(s.target)
   record({ name: 'app', ok: app.ok, level: 'reachable', detail: `${safeUrl(s.target)} → ${app.status ?? app.error}`, remedy: app.ok ? undefined : 'start/reuse this stack\'s web process on its own port' })
@@ -133,7 +136,7 @@ async function preflight(s: WorkflowSettings, record: (item: PreflightItem) => v
     for (const item of targetingItems(stack, { api: s.api, livekit: s.livekit })) record(item)
     for (const item of stackSummary(stack)) record(item)
   }
-  const agentLog = readLog(s.logs.agent)
+  const agentLog = await readLog(s.logs.agent)
   const agents = stack.filter(c => c.component === 'agent' && c.pid)
   if (agentLog && agents.length > 1) record({ name: 'agent registration (log)', ok: false, level: 'configured', detail: `${agents.length} workers target ${s.livekit}; which one the log belongs to (and which one gets dispatched) is ambiguous`, remedy: 'give this stack its own LiveKit; never stop another session\'s worker' })
   else if (agentLog) record(registrationItem(agentLog.text, agentLog.modifiedMs, agents[0], s.livekit))
@@ -151,7 +154,7 @@ async function preflight(s: WorkflowSettings, record: (item: PreflightItem) => v
     if (!existsSync(auth)) { record({ name: `${label} browser state`, ok: false, level: 'access', detail: `missing ${auth}`, remedy: 'run the login command for this account (README: test accounts)' }); continue }
     await browserChecks(s, auth, scenarios, label, record)
   }
-  return true
+  return stack
 }
 
 /** Browser-level checks with the real app: API binding, workspace emission, auth, access, coverage, mode. */
@@ -165,7 +168,7 @@ async function browserChecks(s: WorkflowSettings, auth: string, scenarios: strin
     // Prevent a locally served frontend from sending credentials to another (e.g. production) API.
     await context.route('**/*', async route => {
       const u = new URL(route.request().url())
-      if ((u.pathname.startsWith('/api/') || u.pathname.startsWith('/sessions')) && u.origin !== new URL(s.api).origin) { unexpected.add(u.origin); return route.abort() }
+      if (/^\/(?:api|sessions)(?:\/|$)/i.test(u.pathname) && u.origin !== new URL(s.api).origin) { unexpected.add(u.origin); return route.abort() }
       return route.continue()
     })
     let scope = ''
@@ -237,8 +240,8 @@ export function confirmedExit(code: number, dir: string, scenario: string, since
       if (statSync(run).mtimeMs < since) continue
       const manifest = JSON.parse(readFileSync(resolve(run, 'manifest.json'), 'utf8')) as { scenario?: string }
       if (manifest.scenario !== scenario) continue
-      const report = JSON.parse(readFileSync(resolve(run, 'report.json'), 'utf8')) as { outcome?: string }
-      outcomes.push(report.outcome ?? 'missing')
+      const report = JSON.parse(readFileSync(resolve(run, 'report.json'), 'utf8')) as { scenario?: string; outcome?: string }
+      outcomes.push(report.scenario === scenario ? report.outcome ?? 'missing' : 'wrong scenario')
     } catch { outcomes.push('missing') }
   }
   if (outcomes.length === 1 && outcomes[0] === 'passed') return 0
@@ -250,6 +253,16 @@ export function workflowOutcome(ready: boolean, command: string, results: Array<
   if (!ready) return 'blocked'
   if (command === 'preflight') return 'preflight-ready'
   return results.length && results.every(r => r.exit === 0) ? 'passed' : 'not-passed'
+}
+
+export async function runScenarios(scenarios: string[], failFast: boolean, run: (scenario: string) => Promise<number>) {
+  const results: Array<{ scenario: string; exit: number }> = []
+  for (const scenario of scenarios) {
+    const exit = await run(scenario)
+    results.push({ scenario, exit })
+    if (failFast && exit !== 0) break
+  }
+  return results
 }
 
 async function main() {
@@ -268,18 +281,20 @@ async function main() {
   }
   const starts: Record<string, number> = {}
   for (const kind of ['api', 'agent'] as const) { const p = s.logs[kind]; if (p && existsSync(p)) starts[kind] = statSync(p).size }
-  const results: Array<{ scenario: string; exit: number }> = []
+  let application: Awaited<ReturnType<typeof preflight>> = []
+  let results: Awaited<ReturnType<typeof runScenarios>> = []
   let ready = false
   try {
-    await preflight(s, record)
+    application = await preflight(s, record)
     ready = items.every(i => i.ok || i.advisory)
     process.stdout.write(`\nPreflight ${ready ? 'READY' : 'BLOCKED'} — prerequisites only; a voice test has not run.\n`)
-    if (ready && s.command === 'test') for (const scenario of s.scenarios) results.push({ scenario, exit: await child(s, scenario, dir) })
+    if (ready && s.command === 'test') results = await runScenarios(s.scenarios, s.failFast, scenario => child(s, scenario, dir))
   } finally {
     saveLogs(s, dir, starts, secrets)
     const outcome = workflowOutcome(ready, s.command, results)
     writeFileSync(resolve(dir, 'workflow.json'), JSON.stringify({ command: s.command, target: safeUrl(s.target), api: safeUrl(s.api), livekit: safeUrl(s.livekit),
-      workspace: s.workspace ?? 'Personal', scenarios: s.scenarios, preflight: items, results, outcome }, null, 2), { mode: 0o600 })
+      workspace: s.workspace ?? 'Personal', scenarios: s.scenarios, failFast: s.failFast,
+      application, preflight: items, results, outcome }, null, 2), { mode: 0o600 })
     process.stdout.write(`Workflow outcome: ${outcome}\nEvidence: ${dir}\n`)
   }
   process.exitCode = !ready ? 2 : results.find(r => r.exit !== 0)?.exit ?? 0

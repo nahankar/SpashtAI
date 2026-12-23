@@ -58,6 +58,8 @@ from backend_profiles import BackendProfile, SttMode, profile_for
 from elevate_live_words import LiveWordEvidenceCollector
 from elevate_stream_clock import StreamClockTracker
 from elevate_turn_upload import attach_stream_clocks, build_turn_upload_batches
+from elevate_recognition import ElevateRecognition, supervision_applies
+from supervised_stt import keep_session_through_provider_errors
 from live_pacing import LivePacingTracker
 from pace_timestamps import validate_timestamp_evidence
 
@@ -437,6 +439,7 @@ class CoachingAgent(Agent):
             provider=stt_provider or voice_backend
         )
         self._stream_clocks = StreamClockTracker()
+        self._recognition: ElevateRecognition | None = None
 
     async def _observe_stream_clock(self, audio, epoch: int):
         """Forward every frame unchanged while measuring its sample envelope."""
@@ -447,8 +450,25 @@ class CoachingAgent(Agent):
                 logger.warning("Live stream clock frame skipped")
             yield frame
 
+    def supervise_recognition(self, recognition: "ElevateRecognition | None") -> None:
+        """Replace recognizer streams that stop responding (streaming STT only); set before the session starts."""
+        self._recognition = recognition
+
     async def stt_node(self, audio, model_settings: ModelSettings):
         """Retain source evidence and the STT sample envelope, not a recording offset."""
+        default = lambda frames: Agent.default.stt_node(self, frames, model_settings)  # noqa: E731
+        recognition = self._recognition
+        if recognition is None or audio is None:
+            async for ev in self._recognized_stream(audio, default):
+                yield ev
+            return
+        keep_session_through_provider_errors(self)
+        provider = recognition.provider(default)
+        async for ev in recognition.supervise(audio, lambda frames: self._recognized_stream(frames, provider)):
+            yield ev
+
+    async def _recognized_stream(self, audio, open_provider):
+        """One recognizer stream, its own evidence epoch, measured on exactly the audio sent to it."""
         self._live_word_evidence.begin_stream()
         epoch = self._live_word_evidence.epoch
         try:
@@ -456,21 +476,27 @@ class CoachingAgent(Agent):
         except Exception:
             logger.warning("Live stream clock unavailable")
         observed = self._observe_stream_clock(audio, epoch) if audio is not None else audio
-        async for ev in Agent.default.stt_node(self, observed, model_settings):
-            try:
-                if (
-                    isinstance(ev, stt.SpeechEvent)
-                    and ev.type == stt.SpeechEventType.FINAL_TRANSCRIPT
-                    and ev.alternatives
-                ):
-                    self._ingest_stt_word_timing(ev.alternatives[0])
-                    self._live_word_evidence.ingest(ev)
-                    if self._live_word_evidence.epoch != epoch:
-                        self._stream_clocks.invalidate(epoch, "stream_epoch_changed")
-                        epoch = self._live_word_evidence.epoch
-            except Exception as e:  # never let metrics break transcription
-                logger.warning("Live timing capture unavailable: %s", type(e).__name__)
-            yield ev
+        events = open_provider(observed).__aiter__()
+        try:
+            async for ev in events:
+                try:
+                    if (
+                        isinstance(ev, stt.SpeechEvent)
+                        and ev.type == stt.SpeechEventType.FINAL_TRANSCRIPT
+                        and ev.alternatives
+                    ):
+                        self._ingest_stt_word_timing(ev.alternatives[0])
+                        self._live_word_evidence.ingest(ev)
+                        if self._live_word_evidence.epoch != epoch:
+                            self._stream_clocks.invalidate(epoch, "stream_epoch_changed")
+                            epoch = self._live_word_evidence.epoch
+                except Exception as e:  # never let metrics break transcription
+                    logger.warning("Live timing capture unavailable: %s", type(e).__name__)
+                yield ev
+        finally:
+            close = getattr(events, "aclose", None)
+            if close is not None:
+                await close()
 
     def _ingest_stt_word_timing(self, alt) -> None:
         text = (getattr(alt, "text", "") or "").strip()
@@ -2050,11 +2076,40 @@ async def entrypoint(ctx: JobContext):
                 except Exception as e:
                     logger.debug(f"metrics_collected hook failed: {e}")
 
+        def _publish_recognition_state(state: str) -> None:
+            async def _publish() -> None:
+                try:
+                    await ctx.room.local_participant.publish_data(
+                        json.dumps({"type": "session_state", "text": state}).encode(),
+                        topic="lk.control",
+                    )
+                except Exception:
+                    logger.warning("Recognition state could not be published")
+            asyncio.create_task(_publish())
+
+        recognition = (
+            ElevateRecognition.from_environment(
+                turn_index=lambda: _current_user_turn_index(),
+                publish_state=_publish_recognition_state,
+            )
+            if supervision_applies(effective_backend, voice_cfg.stt_provider) else None
+        )
+        agent.supervise_recognition(recognition)
+        logger.info("Recognizer supervision %s (backend=%s stt=%s)",
+                    "on" if recognition else "off", effective_backend, voice_cfg.stt_provider)
+
         # Hook live-pacing measurement into VAD + transcript signals.
         @session.on("user_state_changed")
         def _on_user_state(ev):  # noqa: ANN001
             try:
                 new_state = getattr(ev, "new_state", "") or ""
+                old_state = getattr(ev, "old_state", "") or ""
+                if recognition is not None:
+                    at = getattr(ev, "created_at", None)
+                    if new_state == "speaking":
+                        recognition.speech_started(at)
+                    elif old_state == "speaking":
+                        recognition.speech_ended(at)
                 pacing_tracker.on_user_state_changed(new_state)
                 if new_state != "speaking":
                     _schedule_pending_user_metrics()
@@ -2823,6 +2878,9 @@ async def entrypoint(ctx: JobContext):
                         meta = committed_user_meta.get(user_seq)
                         if meta and meta.get("metrics"):
                             entry["metrics"] = dict(meta["metrics"])
+                        integrity = agent._recognition.note(user_seq) if agent._recognition else None
+                        if integrity:
+                            entry.setdefault("metrics", {})["recognition_integrity"] = dict(integrity)
                     turns_payload.append(entry)
 
                 if turns_payload:

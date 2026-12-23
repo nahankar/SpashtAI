@@ -66,16 +66,16 @@ export interface ExperienceAdapter {
 }
 
 /**
- * Read-only access to the application's API using the browser's own session. The origin is learned from the
- * requests the app itself makes; the token never leaves this object or appears in evidence.
+ * Read-only access to the expected API using the browser's own session, after observing it in use.
  */
 export class AppApi {
   origin: string | null = null
   private workspaceToken: string | null = null
 
-  constructor(private readonly page: Page, private readonly context: BrowserContext, private readonly workspace?: string) {
+  constructor(private readonly page: Page, private readonly context: BrowserContext, expectedOrigin: string, private readonly workspace?: string) {
     page.on('request', req => {
       const url = new URL(req.url())
+      if (url.origin !== expectedOrigin) return
       if (!this.origin && url.pathname.startsWith('/api/')) this.origin = url.origin
       if (url.origin === this.origin && req.headers()['x-spasht-workspace']) {
         this.workspaceToken = req.headers()['x-spasht-workspace']!
@@ -101,7 +101,7 @@ export class AppApi {
     if (this.workspace && !this.workspaceToken) throw new BlockedError('Workspace token was not observed; refusing Personal diagnostics')
     const token = await this.token()
     return await this.context.request.get(`${this.origin}${path}`, {
-      headers: { ...(this.workspace ? { 'x-spasht-workspace': this.workspaceToken! } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}), ...headers }, timeout, failOnStatusCode: false,
+      headers: { ...(this.workspace ? { 'x-spasht-workspace': this.workspaceToken! } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}), ...headers }, timeout, failOnStatusCode: false, maxRedirects: 0,
     })
   }
 

@@ -24,7 +24,7 @@ it('ends a hung run at the whole-run bound, writes a report and never passes', a
   writeFileSync(authFile, JSON.stringify({ cookies: [], origins: [] }))
   const providers = providerConfig({ VTC_STT_PROVIDER: 'none', VTC_LLM_PROVIDER: 'scripted', VTC_TTS_PROVIDER: 'macos-say' })
   const cfg: RunConfig = {
-    targetUrl: target, targetKind: 'local', experience: 'interview', scenario: 'confident-interview', profile: 'qa-engineer', authFile,
+    targetUrl: target, targetKind: 'local', apiUrl: target, experience: 'interview', scenario: 'confident-interview', profile: 'qa-engineer', authFile,
     headed: false, muteSpeakers: true, maxDurationMs: 60_000, maxTurns: 3, outputDir: join(dir, 'runs'), trace: false, traceFull: false, video: false,
     seed: 1, interviewMinutes: 5, elevateFocus: 'clarity', closeUnfinished: false, verifyTimeoutMs: 1000, providers, runTimeoutMs: 4000,
   }

@@ -10,6 +10,8 @@ export interface Decision {
   note?: string
 }
 
+export class InvalidCandidateDecision extends Error {}
+
 /**
  * The candidate's own conversation state and instructions. It only ever sees what the tool independently
  * recognized from SpashtAI's audio — never DOM transcripts or agent state.
@@ -50,7 +52,16 @@ export class CandidateBrain {
       { role: 'user', content: heard },
     ]
     const raw = await this.chat.complete(messages, { json: true, signal })
-    return parseDecision(raw)
+    try { return parseDecision(raw) } catch (error) {
+      if (!(error instanceof InvalidCandidateDecision)) throw error
+      // One repair, through the same provider budget and turn cancellation.
+      // Never synthesize an incomplete envelope or silently retry a voice case.
+      const repaired = await this.chat.complete([...messages,
+        { role: 'assistant', content: raw },
+        { role: 'user', content: 'That reply was not a valid decision envelope. Answer the last spoken prompt in character using complete JSON with action, text and boolean sessionComplete. Put only the words to speak inside text. Do not repeat or describe the envelope.' },
+      ], { json: true, signal })
+      return { ...parseDecision(repaired), note: 'candidate decision repaired once after invalid model JSON' }
+    }
   }
 
   /** Records only what was actually spoken (or the fact that the candidate stayed silent). */
@@ -73,15 +84,25 @@ export class CandidateBrain {
 export function parseDecision(raw: string): Decision {
   const match = raw.match(/\{[\s\S]*\}/)
   if (match) {
+    let value: Partial<Decision> | null
     try {
-      const value = JSON.parse(match[0]) as Partial<Decision>
-      const text = typeof value.text === 'string' ? value.text.trim() : ''
-      const action = value.action === 'wait' || !text ? 'wait' : 'answer'
-      return { action, text: action === 'answer' ? cleanSpoken(text) : '', sessionComplete: value.sessionComplete === true }
-    } catch { /* fall through to plain text */ }
+      value = JSON.parse(match[0]) as Partial<Decision> | null
+    } catch { throw new InvalidCandidateDecision('Candidate model returned malformed decision JSON') }
+    if (!value || !['answer', 'wait'].includes(value.action ?? '') || typeof value.text !== 'string'
+      || (value.sessionComplete !== undefined && typeof value.sessionComplete !== 'boolean')) {
+      throw new InvalidCandidateDecision('Candidate model returned an invalid decision envelope')
+    }
+    const text = value.text.trim()
+    if (looksLikeDecision(text)) throw new InvalidCandidateDecision('Candidate model put its control envelope inside spoken text')
+    const action = value.action === 'wait' || !text ? 'wait' : 'answer'
+    return { action, text: action === 'answer' ? cleanSpoken(text) : '', sessionComplete: value.sessionComplete === true }
   }
-  const text = cleanSpoken(raw)
-  return text ? { action: 'answer', text, sessionComplete: false, note: 'unstructured model output used as the answer' } : { action: 'wait', text: '', sessionComplete: false, note: 'empty model output' }
+  throw new InvalidCandidateDecision('Candidate model returned no complete decision envelope')
+}
+
+function looksLikeDecision(text: string): boolean {
+  return /^\s*(?:```(?:json)?\s*)?\{/.test(text) || /^\s*["'](?:action|sessionComplete)["']\s*:/.test(text)
+    || /^\s*action\W+(?:answer|wait)\W+text\W*$/i.test(text)
 }
 
 /** Strips markup a speech synthesizer would read aloud. */

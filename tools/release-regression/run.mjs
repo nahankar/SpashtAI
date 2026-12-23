@@ -4,15 +4,15 @@ import { readFileSync, writeFileSync, mkdirSync, readdirSync, statSync, realpath
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { assertClean, git, localEndpoint, policyDigest, sha256, signReport, validateVitest, validateVoice } from './gate.mjs';
+import { assertClean, git, policyDigest, sha256, signReport, validateVitest } from './gate.mjs';
 import { policy } from './policy.mjs';
 import { randomUUID } from 'node:crypto';
 import { validateProductionRoleEvidence } from './production-role.mjs';
+import { voiceProfiles, voiceArgs, runVoiceMatrix, validateVoiceBundle } from './voice.mjs';
 
 const root = realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..'));
 const json = file => JSON.parse(readFileSync(file, 'utf8'));
 const save = (file, value) => writeFileSync(file, JSON.stringify(value, null, 2), { mode: 0o600 });
-const walk = dir => readdirSync(dir, { withFileTypes: true }).flatMap(e => e.isDirectory() ? walk(path.join(dir, e.name)) : [path.join(dir, e.name)]);
 let out, report;
 try {
   const { values } = parseArgs({ options: { config: { type: 'string' } } });
@@ -20,14 +20,16 @@ try {
   assertClean(root);
   const commit = git(root, 'rev-parse', 'HEAD');
   const c = json(values.config);
-  if (!c.signingKey || !c.python || !c.env || !c.voice?.organization?.slug) throw Error('Private configuration is incomplete');
+  if (!c.signingKey || !c.python || !c.env) throw Error('Private configuration is incomplete');
   if ((statSync(c.signingKey).mode & 0o077) !== 0) throw Error('Signing key must be private (mode 600)');
   if (realpathSync(c.signingKey).startsWith(root + path.sep)) throw Error('Keep signing key outside the source checkout');
   for (const name of policy.databaseEnv) {
     const u = new URL(c.env[name]);
     if (u.protocol !== 'postgresql:' || !['localhost', '127.0.0.1'].includes(u.hostname)) throw Error(`Missing isolated test database: ${name}`);
   }
-  for (const key of ['target', 'api', 'livekit']) localEndpoint(c.voice[key]);
+  if ((c.env.VTC_LOCAL_RECOVERY_PROBE ?? process.env.VTC_LOCAL_RECOVERY_PROBE ?? '').trim() ||
+      (c.env.SPASHTAI_DEV_STT_FAULT ?? process.env.SPASHTAI_DEV_STT_FAULT ?? '').trim()) throw Error('Release runs forbid recovery probes and faults');
+  const profiles = voiceProfiles(c.voice);
   out = path.join(root, '.release-regression', 'runs', `${commit}-${Date.now()}`);
   mkdirSync(out, { recursive: true, mode: 0o700 });
   report = { schema: 1, commit, tree: git(root, 'rev-parse', 'HEAD^{tree}'), policyDigest,
@@ -35,7 +37,7 @@ try {
   const unchanged = () => { assertClean(root); if (git(root, 'rev-parse', 'HEAD') !== commit) throw Error('Release commit changed during testing'); };
   const execute = (command, args, cwd, logfile, timeout) => new Promise((resolve, reject) => {
     const log = [];
-    const child = spawn(command, args, { cwd, env: { ...process.env, ...c.env, CI: '1' }, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    const child = spawn(command, args, { cwd, env: { ...process.env, ...c.env, CI: '1', VTC_WORKSPACE: '', VTC_LOCAL_RECOVERY_PROBE: '', SPASHTAI_DEV_STT_FAULT: '' }, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     // Raw diagnostics stay in a private ignored evidence directory. Never publish them as CI console output.
     child.stdout.on('data', b => log.push(b)); child.stderr.on('data', b => log.push(b));
     let timedOut = false;
@@ -85,32 +87,17 @@ try {
   await stage('voice-tool-typecheck', npm, ['run', 'typecheck'], tool);
   const toolFile = path.join(out, 'voice-tool-tests.json');
   await stage('voice-tool-tests', npm, ['test', '--', '--reporter=json', `--outputFile=${toolFile}`], tool, () => ({ ...validateVitest(json(toolFile)), resultDigest: sha256(readFileSync(toolFile)) }));
-  for (const context of ['personal', 'organization']) {
-    const scope = c.voice[context];
-    const evidence = path.join(tool, 'runs', `release-${commit}-${context}-${Date.now()}`);
-    const args = ['tools/release-regression/voice-matrix.mjs', '--config', path.resolve(values.config), '--context', context, '--output', evidence];
-    await stage(`voice-${context}`, process.execPath, args, root, () => {
-      const files = walk(evidence), workflows = files.filter(f => path.basename(f) === 'workflow.json');
-      if (workflows.length !== policy.scenarios.length) throw Error('Missing or duplicate voice workflow');
-      const outcomes = workflows.map(json);
-      if (outcomes.some(w => w.command !== 'test' || w.outcome !== 'passed' || w.results.length !== 1 || w.results[0].exit !== 0) ||
-          new Set(outcomes.map(w => w.results[0].scenario)).size !== policy.scenarios.length) throw Error('Voice workflow did not pass');
-      const reportFiles = files.filter(f => path.basename(f) === 'report.json');
-      for (const file of reportFiles) {
-        const runFiles = files.filter(f => f.startsWith(path.dirname(file) + path.sep));
-        for (const prefix of ['mic-', 'incoming-']) {
-          if (!runFiles.some(f => path.basename(f).startsWith(prefix) && f.endsWith('.wav') && statSync(f).size > 44)) throw Error('Actual microphone/received audio artifact is missing');
-        }
-      }
-      const reports = reportFiles.map(json);
-      if (reports.length !== policy.scenarios.length || new Set(reports.map(r => r.scenario)).size !== policy.scenarios.length) throw Error('Voice reports incomplete');
-      const scenarios = policy.scenarios.map(scenario => validateVoice(reports.find(r => r.scenario === scenario), { commit, root,
-        workspace: context === 'organization' ? scope.slug : 'Personal', target: c.voice.target, scenario }));
-      // Bind the complete evidence bundle, including microphone audio and browser playback diagnostics.
-      const digest = sha256(files.sort().map(f => `${path.relative(evidence, f)}:${sha256(readFileSync(f))}`).join('\n'));
-      return { scenarios, evidenceDigest: digest, evidenceDirectory: evidence };
-    }, 150 * 60_000);
-  }
+  const runVoiceStage = async (id, profile, scenario) => {
+    const evidence = path.join(tool, 'runs', `release-${commit}-${id}-${Date.now()}`);
+    const args = voiceArgs(profile, scenario ? [scenario] : profile.scope.scenarios,
+      { root, output: evidence, preflight: !scenario });
+    await stage(id, npm, args, tool,
+      () => validateVoiceBundle(evidence, profile, { commit, root, scenario }),
+      scenario ? 30 * 60_000 : 10 * 60_000);
+  };
+  await runVoiceMatrix(profiles,
+    (id, profile) => runVoiceStage(id, profile),
+    (id, profile, scenario) => runVoiceStage(id, profile, scenario));
   await roleCheck('production-role-permissions-final');
   unchanged(); report.finishedAt = new Date().toISOString(); report.outcome = 'passed';
   const signed = signReport(report, readFileSync(c.signingKey));

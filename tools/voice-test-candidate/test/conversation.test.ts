@@ -4,7 +4,7 @@ import type { Utterance } from '../src/browser/bridge.js'
 import type { Decision } from '../src/candidate/brain.js'
 
 /** Real timers with short durations: the engine's timing logic runs unmodified, tests stay fast. */
-function harness(over: Partial<EngineOptions> = {}, behaviour: { micOpen?: () => boolean; decideMs?: number; playMs?: number; decide?: (h: string) => Decision; complete?: () => boolean; decideNever?: boolean } = {}) {
+function harness(over: Partial<EngineOptions> = {}, behaviour: { micOpen?: () => boolean; decideMs?: number; playMs?: number; decide?: (h: string) => Decision; complete?: () => boolean; decideNever?: boolean; synthesize?: EnginePorts['synthesize']; withholdPlaybackEnd?: boolean } = {}) {
   const texts = new Map<string, string>()
   const log: Array<{ kind: string; data?: Record<string, unknown> }> = []
   const decided: string[] = []
@@ -31,16 +31,22 @@ function harness(over: Partial<EngineOptions> = {}, behaviour: { micOpen?: () =>
       return behaviour.decide ? behaviour.decide(heard) : { action: 'answer', text: `answer to: ${heard}`, sessionComplete: false }
     },
     commit: () => undefined,
-    synthesize: async () => ({ audio: (async function* () { yield Buffer.alloc(10) })(), meta: Promise.resolve({}) }),
+    synthesize: behaviour.synthesize ?? (async () => ({ audio: (async function* () { yield Buffer.alloc(10) })(), meta: Promise.resolve({}) })),
     play: async id => {
       played.push(id)
       let finish!: (v: { stopped: boolean; epochMs: number }) => void
       const finished = new Promise<{ stopped: boolean; epochMs: number }>(r => { finish = r })
-      const timer = setTimeout(() => finish({ stopped: false, epochMs: Date.now() }), behaviour.playMs ?? 30)
-      active.set(id, () => { clearTimeout(timer); finish({ stopped: true, epochMs: Date.now() }) })
+      if (!behaviour.withholdPlaybackEnd) {
+        const timer = setTimeout(() => finish({ stopped: false, epochMs: Date.now() }), behaviour.playMs ?? 30)
+        active.set(id, () => { clearTimeout(timer); finish({ stopped: true, epochMs: Date.now() }) })
+      }
       return { startEpoch: Date.now(), micOpenAtStart: true, finished }
     },
-    stop: async id => { stopped.push(id); active.get(id)?.() },
+    stop: async id => {
+      stopped.push(id)
+      if (behaviour.withholdPlaybackEnd) throw new Error('test stop delivery failed')
+      active.get(id)?.()
+    },
     micOpen: async () => behaviour.micOpen ? behaviour.micOpen() : true,
     appSpeaking: () => appSpeaking,
     completion: async () => ({ complete: behaviour.complete?.() ?? false }),
@@ -68,6 +74,16 @@ function harness(over: Partial<EngineOptions> = {}, behaviour: { micOpen?: () =>
 }
 
 describe('ConversationEngine', () => {
+  it('fails a turn if synthesis metadata rejects, even when playback can finish normally', async () => {
+    const h = harness({ maxTurns: 1 }, { playMs: 200, synthesize: async () => ({
+      audio: (async function* () { yield Buffer.alloc(10) })(),
+      meta: new Promise((_resolve, reject) => setTimeout(() => reject(new Error('synthesis metadata rejected')), 25)),
+    }) })
+    const run = h.engine.run()
+    await h.say('Go ahead.')
+    expect(await run).toEqual({ kind: 'error', detail: 'synthesis metadata rejected' })
+    expect(h.engine.turns[0]).toMatchObject({ spoken: null, audioError: 'synthesis metadata rejected', stoppedEarly: true })
+  })
   it('stops with an error when a reply decision never settles, instead of stalling past every bound', async () => {
     const h = harness({ decideTimeoutMs: 150, maxDurationMs: 60_000, appSilenceTimeoutMs: 60_000 }, { decideNever: true })
     const run = h.engine.run()
@@ -145,8 +161,8 @@ describe('ConversationEngine', () => {
     expect((await h.engine.run()).kind).toBe('max_duration')
   })
 
-  it('stops candidate audio and resolves when cancelled mid-reply', async () => {
-    const h = harness({}, { playMs: 2000 })
+  it.each([false, true])('resolves when cancelled mid-reply (withhold playback event: %s)', async withholdPlaybackEnd => {
+    const h = harness({}, { playMs: 2000, withholdPlaybackEnd })
     const run = h.engine.run()
     await h.say('Describe your last project.')
     await h.wait(150)
@@ -155,19 +171,26 @@ describe('ConversationEngine', () => {
     const stop = await run
     expect(stop.kind).toBe('cancelled')
     expect(h.stopped).toContain(h.played[0])
-  })
+    expect(h.engine.turns[0]).toMatchObject({ stoppedEarly: true })
+    expect(h.engine.turns[0].audioError).toBeUndefined()
+    if (withholdPlaybackEnd) expect(h.kinds()).toContain('candidate_stop_error')
+  }, 2000)
 
   it('yields when SpashtAI talks over the candidate', async () => {
-    const h = harness({ maxTurns: 1 }, { playMs: 1500 })
+    const h = harness({ maxTurns: 1 }, { playMs: 1500, synthesize: async (_text, _turn, signal) => ({
+      audio: (async function* () { yield Buffer.alloc(10) })(),
+      meta: new Promise((_resolve, reject) => signal?.addEventListener('abort', () => reject(signal.reason), { once: true })),
+    }) })
     const run = h.engine.run()
     await h.say('Go ahead.')
     await h.wait(120)
     h.engine.onSpeechStart(Date.now())
     h.setSpeaking(true)
-    await run
+    expect((await run).kind).toBe('max_turns')
     h.setSpeaking(false)
     expect(h.kinds()).toContain('candidate_yielded_to_app')
     expect(h.engine.turns[0].stoppedEarly).toBe(true)
+    expect(h.engine.turns[0].audioError).toBeUndefined()
   })
 
   it('keeps a controlled silence before answering and records whether SpashtAI re-prompted', async () => {

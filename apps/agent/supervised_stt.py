@@ -1,4 +1,4 @@
-"""Let Interview's existing bounded recognizer supervisor own provider failures."""
+"""Let the bounded recognizer supervisor (Interview and Elevate) own provider failures."""
 
 import logging
 from livekit.agents.stt import STTError
@@ -9,8 +9,9 @@ logger = logging.getLogger("spashtai-agent.supervised_stt")
 def keep_session_through_provider_errors(agent) -> None:
     """Keep SDK errors from closing a session before its supervisor can recover.
 
-    Adapted from the unreleased Stage 5 fix aac15c8. Use only where the caller
-    already supervises/replays the stream and reports lasting failure unavailable.
+    The single implementation of Stage 5 aac15c8, deployed first for Interview and
+    shared with Elevate's supervision. Use only where the caller already
+    supervises/replays the stream and reports lasting failure unavailable.
     The stream still raises its original error; this changes its session-level
     notification, not audio, transcripts, credentials or provider acceptance.
     """

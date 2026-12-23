@@ -24,7 +24,7 @@ function fixture(t, { mode = 'valid', wait = 0 } = {}) {
   const config = path.join(temp, 'config.json'); put(config, JSON.stringify({ signingKey: key, testOnly: true }));
   put(path.join(root, 'tools/release-regression/run.mjs'), `
 import * as fs from 'node:fs'; import {execFileSync} from 'node:child_process';
-import {signReport,policyDigest} from './gate.mjs'; import {policy} from './policy.mjs';
+import {signReport,policyDigest} from './gate.mjs'; import {policy,preflightId,voiceId} from './policy.mjs';
 const cfg=JSON.parse(fs.readFileSync(process.argv.at(-1))); await new Promise(r=>setTimeout(r,${wait}));
 const git=(...a)=>execFileSync('git',a,{encoding:'utf8'}).trim();
 const commit=git('rev-parse','HEAD'), tree=git('rev-parse','HEAD^{tree}');
@@ -32,7 +32,12 @@ if(${JSON.stringify(mode)}==='exit-failure')process.exit(1);
 if(${JSON.stringify(mode)}==='no-report')process.exit(0);
 const target=policy.productionRole,challenge='12345678-1234-4234-8234-123456789abc';
 const role={schema:1,outcome:'passed',credentialSource:'ec2-instance-profile',commit,nonce:challenge,roleArn:target.roleArn,callerArn:'arn:aws:sts::'+target.roleArn.split(':')[4]+':assumed-role/'+target.roleArn.split('/').at(-1)+'/'+target.instanceId,instanceId:target.instanceId,region:target.region,model:target.model,streamedResponseReceived:true,stopReason:'end_turn',requestId:'synthetic-unit-test',checkedAt:new Date().toISOString()};
-const p={schema:1,commit,tree,policyDigest,outcome:'passed',startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),stages:policy.stages.map(id=>({id,status:'passed',exit:0,evidenceDigest:'a'.repeat(64),...(['voice-personal','voice-organization'].includes(id)?{scenarios:policy.scenarios.map(scenario=>({scenario,passed:1}))}:{}),...(id.startsWith('production-role-permissions')?{challenge,productionRole:role}:{})}))};
+const stages=policy.stages.map(id=>({id,status:'passed',exit:0,evidenceDigest:'a'.repeat(64),...(id.startsWith('production-role-permissions')?{challenge,productionRole:role}:{})}));
+for(const scope of policy.matrix){const second=scope.stack==='organizationManual';
+const binding={stack:scope.stack,context:scope.context,workspace:scope.context==='personal'?'Personal':'release-lab',target:'http://localhost:'+(second?5684:5683)+'/',api:'http://localhost:'+(second?4620:4610)+'/',livekit:'ws://localhost:'+(second?7955:7940)+'/'};
+stages.find(s=>s.id===preflightId(scope)).voice=binding;
+for(const item of scope.scenarios)stages.find(s=>s.id===voiceId(scope,item.scenario)).voice={...binding,...item,passed:1,failFast:true};}
+const p={schema:1,commit,tree,policyDigest,outcome:'passed',startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),stages};
 if(${JSON.stringify(mode)}==='wrong-commit')p.commit='f'.repeat(40);
 const report=${JSON.stringify(mode)}==='unsigned'?p:signReport(p,fs.readFileSync(cfg.signingKey));
 const dir='.release-regression/runs/'+commit+'-'+Date.now();fs.mkdirSync(dir,{recursive:true});fs.writeFileSync(dir+'/release-pass.json',JSON.stringify(report));

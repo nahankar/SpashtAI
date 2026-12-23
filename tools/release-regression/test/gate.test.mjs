@@ -6,13 +6,24 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { policy } from '../policy.mjs';
+import { policy, preflightId, voiceId } from '../policy.mjs';
 import { policyDigest, signReport, verifyReport, validatePayload, validateVitest, validateVoice, assertClean, localEndpoint, verifyFile } from '../gate.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const commit = 'a'.repeat(40), tree = 'b'.repeat(40), digest = 'c'.repeat(64);
 const pair = () => generateKeyPairSync('ed25519', { privateKeyEncoding: { format: 'pem', type: 'pkcs8' }, publicKeyEncoding: { format: 'pem', type: 'spki' } });
 const keys = pair();
-function payload() { return { schema: 1, commit, tree, policyDigest, outcome: 'passed', startedAt: new Date(Date.now() - 1000).toISOString(), finishedAt: new Date().toISOString(), stages: policy.stages.map(id => ({ id, status: 'passed', exit: 0, evidenceDigest: digest, ...(['voice-personal', 'voice-organization'].includes(id) ? { scenarios: policy.scenarios.map(scenario => ({ scenario, passed: 15 })) } : {}), ...(id.startsWith('production-role-permissions') ? roleEvidence() : {}) })) }; }
+const lastVoice = p => p.stages.findLast(s => s.voice?.scenario);
+function payload() {
+ const stages = policy.stages.map(id => ({id,status:'passed',exit:0,evidenceDigest:digest,...(id.startsWith('production-role-permissions')?roleEvidence():{})}));
+ for (const scope of policy.matrix) {
+   const secondary=scope.stack==='organizationManual';
+   const binding={stack:scope.stack,context:scope.context,workspace:scope.context==='personal'?'Personal':'release-lab',
+     target:`http://localhost:${secondary?5684:5683}/`,api:`http://localhost:${secondary?4620:4610}/`,livekit:`ws://localhost:${secondary?7955:7940}/`};
+   stages.find(s=>s.id===preflightId(scope)).voice=binding;
+   for(const item of scope.scenarios) stages.find(s=>s.id===voiceId(scope,item.scenario)).voice={...binding,...item,passed:15,failFast:true};
+ }
+ return {schema:1,commit,tree,policyDigest,outcome:'passed',startedAt:new Date(Date.now()-1000).toISOString(),finishedAt:new Date().toISOString(),stages};
+}
 function roleEvidence() {
  const t=policy.productionRole,challenge='12345678-1234-4234-8234-123456789abc';
  return {challenge,productionRole:{schema:1,outcome:'passed',credentialSource:'ec2-instance-profile',commit,nonce:challenge,
@@ -28,9 +39,9 @@ for (const [name, change] of [
   ['nonzero exit', p => p.stages[0].exit = 1], ['failed stage', p => p.stages[0].status = 'failed'],
   ['pending stage', p => p.stages[0].status = 'pending'], ['skipped stage', p => p.stages[0].status = 'skipped'],
   ['inconclusive stage', p => p.stages[0].status = 'inconclusive'], ['no evidence', p => delete p.stages[0].evidenceDigest],
-  ['missing voice scenario', p => p.stages.find(s=>s.id==='voice-organization').scenarios.pop()],
-  ['duplicate voice scenario', p => {const s=p.stages.find(s=>s.id==='voice-organization');s.scenarios[1]=s.scenarios[0]}],
-  ['zero voice assertions', p => p.stages.find(s=>s.id==='voice-organization').scenarios[0].passed = 0], ['preflight only', p => p.outcome = 'preflight-ready'],
+  ['missing voice scenario', p => delete lastVoice(p).voice],
+  ['duplicate voice scenario', p => lastVoice(p).voice.scenario = 'confident-interview'],
+  ['zero voice assertions', p => lastVoice(p).voice.passed = 0], ['preflight only', p => p.outcome = 'preflight-ready'],
 ]) test(`blocks ${name}`, () => { const p = payload(); change(p); assert.throws(() => validatePayload(p, commit)); });
 test('rejects tampering and an untrusted signing key', () => {
   const e = signReport(payload(), keys.privateKey);
@@ -80,9 +91,9 @@ test('deployment blocks without proof even with legacy skip switches', () => {
 
 function voice() {
  const names = ['session_ended','transcript_saved','saved_transcript_covers_spoken_replies','analysis_available','async_processing_settled','history_entry_displayed','candidate_spoke_into_open_mic','spashtai_audio_received','spashtai_speech_recognized','candidate_speech_on_app_mic_track','natural_completion','saved_recording_plays_in_browser','recording_available','saved_recording_contains_candidate_speech'];
- return {outcome:'passed',scenario:'elevate-learner',target:'http://localhost:5173/',finish:{ended:true},tool:{commit,dirty:false},application:['web','api','agent'].map(component=>({component,commit,status:'verified',dirty:false,sourceDir:path.join(root,'apps',component==='api'?'server':component)})),checks:names.map(name=>({name,status:'passed',required:name!=='natural_completion'}))};
+ return {outcome:'passed',scenario:'elevate-learner',workspace:'Personal',target:'http://localhost:5173/',finish:{ended:true},tool:{commit,dirty:false},application:['web','api','agent'].map(component=>({component,commit,status:'verified',dirty:false,pid:['web','api','agent'].indexOf(component)+1,processStartedAt:'2026-12-16T01:00:01Z',headMovedAt:'2026-12-16T01:00:00Z',endpoint:component==='web'?'http://localhost:5173/':'http://localhost:4000/',targets:component==='web'?{VITE_API_BASE_URL:{value:'http://localhost:4000/'}}:{LIVEKIT_URL:{value:'ws://localhost:7960/'},SERVER_URL:{value:'http://localhost:4000/'}},...(component==='agent'?{recoveryFaultActive:false}:{}),sourceDir:path.join(root,'apps',component==='api'?'server':component)})),checks:names.map(name=>({name,status:'passed',required:name!=='natural_completion'}))};
 }
-const voiceOptions={commit,root,target:'http://localhost:5173',workspace:'Personal',scenario:'elevate-learner'};
+const voiceOptions={commit,root,target:'http://localhost:5173/',api:'http://localhost:4000/',livekit:'ws://localhost:7960/',workspace:'Personal',scenario:'elevate-learner',mode:null};
 test('accepts complete real-voice report schema including advisory completion check',()=>assert.equal(validateVoice(voice(),voiceOptions).scenario,'elevate-learner'));
 for(const [name,change] of [
  ['wrong application revision',r=>r.application[0].commit=tree],['unverified agent',r=>r.application[2].status='unknown'],
@@ -101,3 +112,40 @@ for(const [name,change] of [
  ['partial response',s=>s.productionRole.stopReason='max_tokens'],['no streamed reply',s=>s.productionRole.streamedResponseReceived=false],
  ['stale final permission check',s=>s.productionRole.checkedAt=new Date(Date.now()-180000).toISOString()],
 ])test(`production role gate blocks ${name}`,()=>{const p=payload();change(p.stages.at(-1));assert.throws(()=>validatePayload(p,commit));});
+for(const [name,change] of [
+ ['wrong stack',p=>lastVoice(p).voice.stack='primary'],
+ ['wrong actual mode',p=>lastVoice(p).voice.mode='automatic'],
+ ['wrong case endpoint',p=>lastVoice(p).voice.api='http://localhost:4610/'],
+ ['wrong organization',p=>lastVoice(p).voice.workspace='other'],
+ ['missing fail-fast',p=>delete lastVoice(p).voice.failFast],
+ ['missing preflight binding',p=>delete p.stages.find(s=>s.id==='voice-preflight-personal').voice],
+ ['reordered stages',p=>[p.stages[9],p.stages[12]]=[p.stages[12],p.stages[9]]],
+ ['unexpected stage',p=>p.stages.push({...p.stages[0],id:'extra'})],
+ ['shared stack ports',p=>{for(const s of p.stages.filter(s=>s.voice?.stack==='organizationManual'))Object.assign(s.voice,{target:'http://localhost:5683/',api:'http://localhost:4610/',livekit:'ws://localhost:7940/'});} ],
+]) test(`matrix rejects ${name}`,()=>{const p=payload();change(p);assert.throws(()=>validatePayload(p,commit));});
+for(const [name,change] of [
+ ['wrong API target',r=>r.application[0].targets.VITE_API_BASE_URL.value='http://localhost:9999/'],
+ ['remote LiveKit',r=>r.application[1].targets.LIVEKIT_URL.value='wss://production.invalid/'],
+ ['wrong callback target',r=>r.application[2].targets.SERVER_URL.value='http://localhost:9999/'],
+ ['active agent fault',r=>r.application[2].recoveryFaultActive=true],
+ ['missing fault inspection',r=>delete r.application[2].recoveryFaultActive],
+ ['process predates revision',r=>r.application[0].processStartedAt='2026-12-15T00:00:00Z'],
+ ['duplicate processes',r=>r.application[1].pid=r.application[0].pid],
+ ['candidate recovery probe',r=>r.checks.push({name:'local_recovery_probe_test',status:'passed',required:true})],
+ ['unexpected Elevate mode',r=>r.interviewMode='automatic'],
+])test(`voice rejects ${name}`,()=>{const r=voice();change(r);assert.throws(()=>validateVoice(r,voiceOptions));});
+
+test('policy v3 keeps production-role checks before builds and after the voice matrix, with no legacy scenario list',()=>{
+  assert.equal(policy.version,3);
+  assert.equal(policy.stages[1],'production-role-permissions');
+  assert.ok(policy.stages.indexOf('production-role-permissions')<policy.stages.indexOf('server-build'));
+  assert.equal(policy.stages.at(-1),'production-role-permissions-final');
+  assert.equal(policy.stages.length,10+3+10+1);
+  assert.equal(policy.scenarios,undefined);
+  assert.ok(policy.productionRole.roleArn&&policy.productionRole.instanceId);
+});
+test('release stages cannot omit or reorder the first production-role check',()=>{
+  for(const change of [p=>p.stages.splice(1,1),p=>[p.stages[1],p.stages[2]]=[p.stages[2],p.stages[1]]]){
+    const p=payload();change(p);assert.throws(()=>validatePayload(p,commit));
+  }
+});

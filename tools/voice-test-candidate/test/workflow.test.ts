@@ -2,10 +2,10 @@ import { describe, expect, it } from 'vitest'
 import { boundedNumber, productUrl } from '../src/config.js'
 import { classify } from '../src/report/report.js'
 import { redact } from '../src/redact.js'
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { confirmedExit, defaultMaxMinutes } from '../src/workflow.js'
+import { confirmedExit, defaultMaxMinutes, runScenarios, settings } from '../src/workflow.js'
 
 describe('workflow safety', () => {
   it('keeps bounded voice sessions long enough for manual Interview and Elevate completion', () => {
@@ -20,7 +20,7 @@ describe('workflow safety', () => {
     const run = (name: string, scenario: string, outcome?: string) => {
       mkdirSync(join(dir, name))
       writeFileSync(join(dir, name, 'manifest.json'), JSON.stringify({ scenario }))
-      if (outcome) writeFileSync(join(dir, name, 'report.json'), JSON.stringify({ outcome }))
+      if (outcome) writeFileSync(join(dir, name, 'report.json'), JSON.stringify({ scenario, outcome }))
     }
     run('a', 'elevate-learner')
     expect(confirmedExit(0, dir, 'elevate-learner', since)).toBe(3)
@@ -30,6 +30,34 @@ describe('workflow safety', () => {
     run('c', 'manual-interview', 'inconclusive')
     expect(confirmedExit(0, dir, 'manual-interview', since)).toBe(3)
     expect(confirmedExit(0, dir, 'silence-interview', since)).toBe(3)
+  })
+
+  it.each([undefined, 'inconclusive', 'failed', 'blocked', 'timed-out'])('fail-fast stops on an unconfirmed %s report despite exit zero', async outcome => {
+    const dir = mkdtempSync(join(tmpdir(), 'vtc-fail-fast-'))
+    try {
+      const scenario = 'confident-interview', runDir = join(dir, 'first')
+      mkdirSync(runDir)
+      writeFileSync(join(runDir, 'manifest.json'), JSON.stringify({ scenario }))
+      if (outcome) writeFileSync(join(runDir, 'report.json'), JSON.stringify({ scenario, outcome }))
+      const started: string[] = []
+      const run = async (id: string) => { started.push(id); return confirmedExit(0, dir, id, 0) }
+      const flags = ['test', '--scenario', scenario, '--scenario', 'manual-interview']
+      const strict = settings([...flags, '--fail-fast'], {})
+      expect(await runScenarios(strict.scenarios, strict.failFast, run)).toEqual([{ scenario, exit: 3 }])
+      expect(started).toEqual([scenario])
+      const normal = settings(flags, {})
+      expect(await runScenarios(normal.scenarios, normal.failFast, run)).toHaveLength(2)
+    } finally { rmSync(dir, { recursive: true }) }
+  })
+
+  it('rejects a passed report for the wrong scenario', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'vtc-mismatch-'))
+    try {
+      mkdirSync(join(dir, 'first'))
+      writeFileSync(join(dir, 'first', 'manifest.json'), JSON.stringify({ scenario: 'manual-interview' }))
+      writeFileSync(join(dir, 'first', 'report.json'), JSON.stringify({ scenario: 'confident-interview', outcome: 'passed' }))
+      expect(confirmedExit(0, dir, 'manual-interview', 0)).toBe(3)
+    } finally { rmSync(dir, { recursive: true }) }
   })
 
   it('keeps all navigation in the selected workspace, including playback queries', () => {
