@@ -43,7 +43,8 @@ function bundle(dir,profile,item) {
       ['interview_mode_exercised','practice_settings_applied','practice_ended','answers_captured_by_app','saved_answers_cover_spoken_replies','history_entry_api','history_entry_displayed','feedback_available',...(item.mode==='manual'?['manual_controls_outcomes']:[])];
     names.push('candidate_spoke_into_open_mic','spashtai_audio_received','spashtai_speech_recognized','candidate_speech_on_app_mic_track',
       'natural_completion','saved_recording_plays_in_browser','recording_available','saved_recording_contains_candidate_speech');
-    const r={outcome:'passed',scenario:item.scenario,target:b.target,workspace:b.workspace,finish:{ended:true},
+    const now=Date.now(),r={outcome:'passed',scenario:item.scenario,target:b.target,workspace:b.workspace,finish:{ended:true},
+      identifiers:{sessionId:`session_${item.scenario}_${profile.binding.stack}`},startedAt:new Date(now-50).toISOString(),endedAt:new Date(now).toISOString(),
       ...(item.mode?{interviewMode:item.mode}:{}),tool:{commit,dirty:false},application:app,checks:names.map(name=>({name,required:true,status:'passed'}))};
     writeFileSync(path.join(run,'report.json'),JSON.stringify(r));
     mkdirSync(path.join(run,'audio'));

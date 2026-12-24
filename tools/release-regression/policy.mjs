@@ -28,6 +28,20 @@ export const policy = Object.freeze({
     roleArn: 'arn:aws:iam::465532803842:role/SpashtAI-EC2-Role', instanceId: 'i-0ee888fefd3dbc4ad',
     region: 'us-east-1', model: 'amazon.nova-lite-v1:0' }),
   matrix,
+  // Static fixture stacks: nothing changes interview_conversation during a run. Each stack's row must match these
+  // expectations (the fields conversationAccess reads; the legacy `enabled` column is recorded, not compared),
+  // with signed observations before voice testing and before signing that must show the same row version.
+  //   primary: on, per-user audience. Personal automatic/manual is decided by the automatic learner's grant;
+  //            organization scope is automatic (conversationAccess ignores grants in a workspace data scope).
+  //   organizationManual: disabled, so organization Interview is manual.
+  fixtureFlag: Object.freeze({
+    feature: 'interview_conversation',
+    phases: Object.freeze(['before-voice', 'before-signing']),
+    expected: Object.freeze({
+      primary: Object.freeze({ hidden: false, disabled: false, audience: 'SELECTED_USERS' }),
+      organizationManual: Object.freeze({ hidden: false, disabled: true, audience: 'SELECTED_USERS' }),
+    }),
+  }),
   // These four provider fault cases require a separately hosted HTTP emulator.
   // Normal evaluation/feedback is required by the real voice scenarios.
   optionalServerCases: [{ file: 'interview-practice-database.test.ts', name: 'runs the actual learner worker and Bedrock SDK over local HTTP:' }],

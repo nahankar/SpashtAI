@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
@@ -13,16 +13,26 @@ const commit = 'a'.repeat(40), tree = 'b'.repeat(40), digest = 'c'.repeat(64);
 const pair = () => generateKeyPairSync('ed25519', { privateKeyEncoding: { format: 'pem', type: 'pkcs8' }, publicKeyEncoding: { format: 'pem', type: 'spki' } });
 const keys = pair();
 const lastVoice = p => p.stages.findLast(s => s.voice?.scenario);
+const iso = ms => new Date(ms).toISOString();
+function flagObservation(phase, stack, at, t0) {
+ return {phase,stack,checkedAt:iso(at),database:{host:'loopback',port:stack==='primary'?'55601':'55602',database:'spashtai_regression_voice'},
+   enabled:true,...policy.fixtureFlag.expected[stack],updatedAt:iso(t0-60_000),xmin:stack==='primary'?'948':'1594',grantCount:1,grants:'e'.repeat(64)};
+}
 function payload() {
+ const t0 = Date.now()-2000; let n = 0;
  const stages = policy.stages.map(id => ({id,status:'passed',exit:0,evidenceDigest:digest,...(id.startsWith('production-role-permissions')?roleEvidence():{})}));
  for (const scope of policy.matrix) {
    const secondary=scope.stack==='organizationManual';
    const binding={stack:scope.stack,context:scope.context,workspace:scope.context==='personal'?'Personal':'release-lab',
      target:`http://localhost:${secondary?5684:5683}/`,api:`http://localhost:${secondary?4620:4610}/`,livekit:`ws://localhost:${secondary?7955:7940}/`};
    stages.find(s=>s.id===preflightId(scope)).voice=binding;
-   for(const item of scope.scenarios) stages.find(s=>s.id===voiceId(scope,item.scenario)).voice={...binding,...item,passed:15,failFast:true};
+   for(const item of scope.scenarios) { n++; stages.find(s=>s.id===voiceId(scope,item.scenario)).voice={...binding,...item,passed:15,failFast:true,
+     sessionId:`session_synthetic_${n}`,startedAt:iso(t0+200+n*10),endedAt:iso(t0+205+n*10)}; }
  }
- return {schema:1,commit,tree,policyDigest,outcome:'passed',startedAt:new Date(Date.now()-1000).toISOString(),finishedAt:new Date().toISOString(),stages};
+ const sessionsOf = stack => stages.filter(s=>s.voice?.scenario&&s.voice.stack===stack).map(s=>s.voice.sessionId).sort();
+ const fixtureFlags = [flagObservation('before-voice','primary',t0+100,t0),flagObservation('before-voice','organizationManual',t0+101,t0),
+   {...flagObservation('before-signing','primary',t0+600,t0),sessions:sessionsOf('primary')},{...flagObservation('before-signing','organizationManual',t0+601,t0),sessions:sessionsOf('organizationManual')}];
+ return {schema:1,commit,tree,policyDigest,outcome:'passed',startedAt:iso(t0),finishedAt:new Date().toISOString(),stages,fixtureFlags};
 }
 function roleEvidence() {
  const t=policy.productionRole,challenge='12345678-1234-4234-8234-123456789abc';
@@ -43,6 +53,42 @@ for (const [name, change] of [
   ['duplicate voice scenario', p => lastVoice(p).voice.scenario = 'confident-interview'],
   ['zero voice assertions', p => lastVoice(p).voice.passed = 0], ['preflight only', p => p.outcome = 'preflight-ready'],
 ]) test(`blocks ${name}`, () => { const p = payload(); change(p); assert.throws(() => validatePayload(p, commit)); });
+
+// Policy v3: every case carries its app session and timing; per-stack fixture-flag observations are signed.
+for (const [name, message, change] of [
+  ['case without session', /incomplete voice evidence/, p => delete lastVoice(p).voice.sessionId], ['case without timing', /incomplete voice evidence/, p => delete lastVoice(p).voice.endedAt],
+  ['case before the run started', /incomplete voice evidence/, p => lastVoice(p).voice.startedAt = iso(Date.parse(p.startedAt) - 5000)],
+  ['two cases sharing a session', /own session/, p => lastVoice(p).voice.sessionId = p.stages.find(s => s.voice?.scenario).voice.sessionId],
+  ['no fixture-flag evidence (v2 or v3 draft shape)', /missing or incomplete/, p => delete p.fixtureFlags], ['missing pre-sign observation', /missing or incomplete/, p => p.fixtureFlags.pop()],
+  ['observations out of order', /missing or incomplete/, p => p.fixtureFlags.reverse()], ['unknown stack', /missing or incomplete/, p => p.fixtureFlags[1].stack = 'alternative'],
+  ['primary flag disabled', /policy expectation/, p => { p.fixtureFlags[0].disabled = true; p.fixtureFlags[2].disabled = true; }],
+  ['organization-manual flag enabled', /policy expectation/, p => { p.fixtureFlags[1].disabled = false; p.fixtureFlags[3].disabled = false; }],
+  ['audience EVERYONE', /policy expectation/, p => { p.fixtureFlags[0].audience = 'EVERYONE'; p.fixtureFlags[2].audience = 'EVERYONE'; }],
+  ['hidden flag', /policy expectation/, p => { p.fixtureFlags[1].hidden = true; p.fixtureFlags[3].hidden = true; }],
+  ['row written during the run (xmin)', /changed during the run/, p => p.fixtureFlags[2].xmin = '949'],
+  ['updatedAt changed', /changed during the run/, p => p.fixtureFlags[3].updatedAt = iso(Date.now())], ['grant set changed', /changed during the run/, p => p.fixtureFlags[2].grants = 'f'.repeat(64)],
+  ['legacy enabled column changed', /changed during the run/, p => p.fixtureFlags[2].enabled = false],
+  ['observed a different database later', /changed during the run/, p => p.fixtureFlags[3].database = { ...p.fixtureFlags[3].database, port: '55603' }],
+  ['both stacks on one database', /own fixture database/, p => { for (const i of [1, 3]) p.fixtureFlags[i].database = { ...p.fixtureFlags[0].database }; }],
+  ['before-voice observation after a case started', /bracket/, p => { p.fixtureFlags[1].checkedAt = iso(Date.parse(p.stages.find(s => s.voice?.scenario).voice.startedAt) + 1); }],
+  ['pre-sign observation before the last case ended', /bracket/, p => { p.fixtureFlags[2].checkedAt = iso(Date.parse(lastVoice(p).voice.endedAt) - 1); p.fixtureFlags[3].checkedAt = iso(Date.parse(lastVoice(p).voice.endedAt) - 1); }],
+  ['observation outside the run', /invalid/, p => p.fixtureFlags[0].checkedAt = iso(Date.parse(p.startedAt) - 5000)],
+  ['pre-sign sessions missing one', /bound to the stack/, p => p.fixtureFlags[2].sessions.pop()], ['session list on before-voice', /bound to the stack/, p => p.fixtureFlags[0].sessions = []],
+  ['pre-sign sessions from the other stack', /bound to the stack/, p => { p.fixtureFlags[3].sessions = p.fixtureFlags[2].sessions; }],
+  ['malformed xmin', /invalid/, p => { p.fixtureFlags[0].xmin = 'x'; p.fixtureFlags[2].xmin = 'x'; }], ['remote database', /invalid/, p => { p.fixtureFlags[0].database.host = 'db.example.com'; }],
+  ['malformed observation', /invalid/, p => p.fixtureFlags[0].hidden = 'false'],
+]) test(`blocks ${name}`, () => { const p = payload(); change(p); assert.throws(() => validatePayload(p, commit), message); assert.throws(() => signReport(p, keys.privateKey), message); });
+test('evidence from policy v2 or a v3 draft without fixture-flag evidence is rejected explicitly', () => {
+  for (const draft of [{ ...policy, version: 2 }, { ...policy, fixtureFlag: undefined }]) {
+    const p = payload(); delete p.fixtureFlags; p.policyDigest = createHash('sha256').update(JSON.stringify(draft)).digest('hex');
+    assert.throws(() => validatePayload(p, commit), /different required policy\. This commit requires policy v3.*never accepted/);
+    assert.throws(() => signReport(p, keys.privateKey), /different required policy/);
+  }
+  // The v3 draft at 2c8bcb6 (blocked Stage 5 release 478dfe1e) signed under this digest; it must never verify here.
+  assert.notEqual(policyDigest, '7ca49b44d18469478e4ae67e1b297071511e65f85b83bec4ea18f097363b3efd');
+  assert.equal(policy.version, 3);
+  assert.deepEqual(policy.fixtureFlag.expected, { primary: { hidden: false, disabled: false, audience: 'SELECTED_USERS' }, organizationManual: { hidden: false, disabled: true, audience: 'SELECTED_USERS' } });
+});
 test('rejects tampering and an untrusted signing key', () => {
   const e = signReport(payload(), keys.privateKey);
   assert.throws(() => verifyReport(e, pair().publicKey, commit));
@@ -91,7 +137,7 @@ test('deployment blocks without proof even with legacy skip switches', () => {
 
 function voice() {
  const names = ['session_ended','transcript_saved','saved_transcript_covers_spoken_replies','analysis_available','async_processing_settled','history_entry_displayed','candidate_spoke_into_open_mic','spashtai_audio_received','spashtai_speech_recognized','candidate_speech_on_app_mic_track','natural_completion','saved_recording_plays_in_browser','recording_available','saved_recording_contains_candidate_speech'];
- return {outcome:'passed',scenario:'elevate-learner',workspace:'Personal',target:'http://localhost:5173/',finish:{ended:true},tool:{commit,dirty:false},application:['web','api','agent'].map(component=>({component,commit,status:'verified',dirty:false,pid:['web','api','agent'].indexOf(component)+1,processStartedAt:'2026-12-16T01:00:01Z',headMovedAt:'2026-12-16T01:00:00Z',endpoint:component==='web'?'http://localhost:5173/':'http://localhost:4000/',targets:component==='web'?{VITE_API_BASE_URL:{value:'http://localhost:4000/'}}:{LIVEKIT_URL:{value:'ws://localhost:7960/'},SERVER_URL:{value:'http://localhost:4000/'}},...(component==='agent'?{recoveryFaultActive:false}:{}),sourceDir:path.join(root,'apps',component==='api'?'server':component)})),checks:names.map(name=>({name,status:'passed',required:name!=='natural_completion'}))};
+ return {outcome:'passed',scenario:'elevate-learner',workspace:'Personal',target:'http://localhost:5173/',finish:{ended:true},identifiers:{sessionId:'cmsessionfixture01',sessionName:null},startedAt:'2026-12-16T01:01:00.000Z',endedAt:'2026-12-16T01:09:00.000Z',tool:{commit,dirty:false},application:['web','api','agent'].map(component=>({component,commit,status:'verified',dirty:false,pid:['web','api','agent'].indexOf(component)+1,processStartedAt:'2026-12-16T01:00:01Z',headMovedAt:'2026-12-16T01:00:00Z',endpoint:component==='web'?'http://localhost:5173/':'http://localhost:4000/',targets:component==='web'?{VITE_API_BASE_URL:{value:'http://localhost:4000/'}}:{LIVEKIT_URL:{value:'ws://localhost:7960/'},SERVER_URL:{value:'http://localhost:4000/'}},...(component==='agent'?{recoveryFaultActive:false}:{}),sourceDir:path.join(root,'apps',component==='api'?'server':component)})),checks:names.map(name=>({name,status:'passed',required:name!=='natural_completion'}))};
 }
 const voiceOptions={commit,root,target:'http://localhost:5173/',api:'http://localhost:4000/',livekit:'ws://localhost:7960/',workspace:'Personal',scenario:'elevate-learner',mode:null};
 test('accepts complete real-voice report schema including advisory completion check',()=>assert.equal(validateVoice(voice(),voiceOptions).scenario,'elevate-learner'));
@@ -102,7 +148,8 @@ for(const [name,change] of [
  ['missing mic evidence',r=>r.checks=r.checks.filter(c=>c.name!=='candidate_speech_on_app_mic_track')],
  ['pending analysis',r=>r.checks.find(c=>c.name==='analysis_available').status='pending'],
  ['duplicate check',r=>r.checks.push(r.checks[0])],['wrong source checkout',r=>r.application[0].sourceDir=root],
- ['unfinished session',r=>r.finish.ended=false],['missing playback',r=>r.checks=r.checks.filter(c=>c.name!=='saved_recording_plays_in_browser')],
+ ['unfinished session',r=>r.finish.ended=false],['no app session identity',r=>delete r.identifiers],['malformed session id',r=>r.identifiers.sessionId='x; drop'],
+ ['no case timing',r=>delete r.startedAt],['case ending before it started',r=>r.endedAt='2026-12-16T01:00:00.000Z'],['missing playback',r=>r.checks=r.checks.filter(c=>c.name!=='saved_recording_plays_in_browser')],
 ]) test(`voice blocks ${name}`,()=>{const r=voice();change(r);assert.throws(()=>validateVoice(r,voiceOptions));});
 
 for(const [name,change] of [

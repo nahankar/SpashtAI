@@ -33,11 +33,15 @@ if(${JSON.stringify(mode)}==='no-report')process.exit(0);
 const target=policy.productionRole,challenge='12345678-1234-4234-8234-123456789abc';
 const role={schema:1,outcome:'passed',credentialSource:'ec2-instance-profile',commit,nonce:challenge,roleArn:target.roleArn,callerArn:'arn:aws:sts::'+target.roleArn.split(':')[4]+':assumed-role/'+target.roleArn.split('/').at(-1)+'/'+target.instanceId,instanceId:target.instanceId,region:target.region,model:target.model,streamedResponseReceived:true,stopReason:'end_turn',requestId:'synthetic-unit-test',checkedAt:new Date().toISOString()};
 const stages=policy.stages.map(id=>({id,status:'passed',exit:0,evidenceDigest:'a'.repeat(64),...(id.startsWith('production-role-permissions')?{challenge,productionRole:role}:{})}));
+const t0=Date.now()-2000;let n=0;
 for(const scope of policy.matrix){const second=scope.stack==='organizationManual';
 const binding={stack:scope.stack,context:scope.context,workspace:scope.context==='personal'?'Personal':'release-lab',target:'http://localhost:'+(second?5684:5683)+'/',api:'http://localhost:'+(second?4620:4610)+'/',livekit:'ws://localhost:'+(second?7955:7940)+'/'};
 stages.find(s=>s.id===preflightId(scope)).voice=binding;
-for(const item of scope.scenarios)stages.find(s=>s.id===voiceId(scope,item.scenario)).voice={...binding,...item,passed:1,failFast:true};}
-const p={schema:1,commit,tree,policyDigest,outcome:'passed',startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),stages};
+for(const item of scope.scenarios){n++;stages.find(s=>s.id===voiceId(scope,item.scenario)).voice={...binding,...item,passed:1,failFast:true,sessionId:'session_synthetic_'+n,startedAt:new Date(t0+200+n*10).toISOString(),endedAt:new Date(t0+205+n*10).toISOString()};}}
+const ff=(phase,stack,at)=>({phase,stack,checkedAt:new Date(at).toISOString(),database:{host:'loopback',port:stack==='primary'?'55601':'55602',database:'spashtai_regression_voice'},enabled:true,...policy.fixtureFlag.expected[stack],updatedAt:new Date(t0-60000).toISOString(),xmin:stack==='primary'?'948':'1594',grantCount:1,grants:'d'.repeat(64)});
+const sessionsOf=stack=>stages.filter(s=>s.voice?.scenario&&s.voice.stack===stack).map(s=>s.voice.sessionId).sort();
+const fixtureFlags=[ff('before-voice','primary',t0+100),ff('before-voice','organizationManual',t0+101),{...ff('before-signing','primary',t0+600),sessions:sessionsOf('primary')},{...ff('before-signing','organizationManual',t0+601),sessions:sessionsOf('organizationManual')}];
+const p={schema:1,commit,tree,policyDigest,outcome:'passed',startedAt:new Date(t0).toISOString(),finishedAt:new Date().toISOString(),stages,fixtureFlags};
 if(${JSON.stringify(mode)}==='wrong-commit')p.commit='f'.repeat(40);
 const report=${JSON.stringify(mode)}==='unsigned'?p:signReport(p,fs.readFileSync(cfg.signingKey));
 const dir='.release-regression/runs/'+commit+'-'+Date.now();fs.mkdirSync(dir,{recursive:true});fs.writeFileSync(dir+'/release-pass.json',JSON.stringify(report));

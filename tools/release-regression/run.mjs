@@ -9,6 +9,7 @@ import { policy } from './policy.mjs';
 import { randomUUID } from 'node:crypto';
 import { validateProductionRoleEvidence } from './production-role.mjs';
 import { voiceProfiles, voiceArgs, runVoiceMatrix, validateVoiceBundle } from './voice.mjs';
+import { STACKS, assertUnchanged, fixtureTargets, observeStack, pgFixtureStore } from './fixture-flags.mjs';
 
 const root = realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..'));
 const json = file => JSON.parse(readFileSync(file, 'utf8'));
@@ -30,10 +31,11 @@ try {
   if ((c.env.VTC_LOCAL_RECOVERY_PROBE ?? process.env.VTC_LOCAL_RECOVERY_PROBE ?? '').trim() ||
       (c.env.SPASHTAI_DEV_STT_FAULT ?? process.env.SPASHTAI_DEV_STT_FAULT ?? '').trim()) throw Error('Release runs forbid recovery probes and faults');
   const profiles = voiceProfiles(c.voice);
+  const fixtures = fixtureTargets(c.voice);
   out = path.join(root, '.release-regression', 'runs', `${commit}-${Date.now()}`);
   mkdirSync(out, { recursive: true, mode: 0o700 });
   report = { schema: 1, commit, tree: git(root, 'rev-parse', 'HEAD^{tree}'), policyDigest,
-    startedAt: new Date().toISOString(), outcome: 'running', stages: [] };
+    startedAt: new Date().toISOString(), outcome: 'running', stages: [], fixtureFlags: [] };
   const unchanged = () => { assertClean(root); if (git(root, 'rev-parse', 'HEAD') !== commit) throw Error('Release commit changed during testing'); };
   const execute = (command, args, cwd, logfile, timeout) => new Promise((resolve, reject) => {
     const log = [];
@@ -95,9 +97,27 @@ try {
       () => validateVoiceBundle(evidence, profile, { commit, root, scenario }),
       scenario ? 30 * 60_000 : 10 * 60_000);
   };
+  // Read-only fixture-flag observations of every stack (fixture-flags.mjs): nothing changes the flag during a run.
+  // Before signing, each stack must show the same row version and must contain the sessions its cases created.
+  const observeFixtures = async phase => {
+    for (const stack of STACKS) {
+      const store = await pgFixtureStore(fixtures[stack].url);
+      try {
+        const sessions = phase === 'before-signing' ? report.stages.filter(s => s.voice?.scenario && s.voice.stack === stack).map(s => s.voice.sessionId) : null;
+        const observation = await observeStack({ stack, target: fixtures[stack], store, sessions });
+        if (phase === 'before-signing') assertUnchanged(report.fixtureFlags.find(e => e.phase === 'before-voice' && e.stack === stack), observation);
+        report.fixtureFlags.push({ phase, checkedAt: new Date().toISOString(), ...observation });
+      } catch (error) { throw Error(`Fixture flag check (${phase}, ${stack}) failed: ${error.message}`); }
+      finally { await store.close().catch(() => {}); }
+    }
+    save(path.join(out, 'report.json'), report);
+  };
+  await observeFixtures('before-voice');
   await runVoiceMatrix(profiles,
     (id, profile) => runVoiceStage(id, profile),
     (id, profile, scenario) => runVoiceStage(id, profile, scenario));
+  // Before the final production-role proof, so that proof's 120 s freshness window is unchanged.
+  await observeFixtures('before-signing');
   await roleCheck('production-role-permissions-final');
   unchanged(); report.finishedAt = new Date().toISOString(); report.outcome = 'passed';
   const signed = signReport(report, readFileSync(c.signingKey));

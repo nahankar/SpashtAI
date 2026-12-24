@@ -71,12 +71,99 @@ configuration. Do not edit a shared env file, use root development kill scripts,
 during the run: the runner and the candidate never change flags. On `primary`, enable `interview_conversation`
 with the selected-user audience and grant it to the automatic Personal learner only. Organization Interview is
 automatic there. On `organizationManual`, disable `interview_conversation` while keeping Interview access
-enabled. The gate checks distinct local endpoints and private file references (distinct original regular files,
+enabled. Each stack's flag is checked and signed (*Fixture flags* below). The gate checks distinct local endpoints and private file references (distinct original regular files,
 mode 600, no symlinks), application-reported modes, and exact-commit web/API/agent provenance. The operator must
 separately verify database, storage, configuration and worker isolation; client evidence cannot certify those.
 Provision fictional learners and a ready organization workspace in each stack, enable products and publish
 questions, and authenticate through the normal login/picker UI. Keep accounts, cookies, provider credentials,
 logs and recordings private, and enable no agent fault or candidate recovery probe for this matrix.
+
+### Fixture flags (static stacks, signed evidence)
+
+Each stack is a **static fixture**: its `interview_conversation` row is set once, when the stack is provisioned, and
+nothing in the release runner, the voice tool or any test changes it. The policy fixes what each stack must show:
+
+| Stack | `hidden` | `disabled` | `audience` | Interview mode it produces |
+| --- | --- | --- | --- | --- |
+| `primary` | `false` | `false` | `SELECTED_USERS` (granted to the automatic Personal learner) | automatic for that learner and organization workspaces; manual for the Personal manual learner |
+| `organizationManual` | `false` | `true` | `SELECTED_USERS` | manual |
+
+`enabled` is a legacy column the application ignores. It is recorded but not compared. The automatic/manual
+modes the cases observe are still checked case by case (`interviewMode`), independently of these flags.
+
+`fixture-flags.mjs` observes both stacks, read-only, **before the first voice case** and again **after the last case,
+before the final production-role check and signing**. Each observation must:
+
+- match the policy expectation;
+- read successfully, which needs a single readable row and the grant set;
+- show no unresolved ownership: the legacy advisory lock must be free, with no live or unidentifiable legacy owner lock
+  and no legacy recovery record for that database (see *Legacy recovery tooling*).
+
+The second observation must also show the same database, row version and grant set as the first. Its database must
+contain every app session that the stack's cases created, which ties the observation to the database the stack
+actually used. All four observations are part of the signed report, in a fixed order, and they must bracket every
+case. `gate.mjs` checks all of this again when signing and when verifying.
+
+**What the write detection shows, and its limits.**
+
+- Each observation records the row's Postgres `xmin`, the transaction that wrote the current row version, alongside
+  `updatedAt`.
+- Any committed `UPDATE` of the row, or a `DELETE` and re-insert, creates a new `xmin`. That includes raw SQL that
+  leaves `updatedAt` alone, a write of identical values, and a change and change-back. Row locks (`SELECT … FOR SHARE`)
+  do not.
+- So equal `xmin` values at both observations show that **no committed write to the flag row** happened in between.
+  The opt-in disposable-database test measures each of these cases.
+- It is not proof of more than that:
+  - **Grants are compared as a digest of (user, `xmin`) at both points.** A grant added and removed again between
+    them leaves no trace (the test demonstrates this).
+  - **Writes to other tables are not covered.** That includes workspace, product or account settings that also shape
+    a case.
+  - **Uncommitted or rolled-back writes leave no trace.** That is harmless, because no reader saw them.
+  - **The check proves nothing for a stack it did not observe.**
+- Table rewrites (`VACUUM FULL`, `CLUSTER`, dump/restore) change `xmin` too and fail the run closed. Do not run them on
+  fixture databases during a release.
+
+**Configuration.** Each stack in the private config sets `fixtureDatabaseUrl`: a loopback `postgresql://` URL naming
+that stack's own database (the two must differ). Prefer a read-only role:
+`GRANT SELECT ON "PlatformFeatureFlag", "UserFeatureGrant", "Session"`. It needs no other privilege, and advisory-lock
+checks work for any role. Identities in the evidence carry host class, port and database name only, never credentials.
+
+**Correcting a fixture.** When a check fails with a mismatch, correct the flag on that stack through its admin UI (or the
+provisioning script) to the value in the table above, outside any run. Never during a run, and never on a shared
+database to make a test pass. Then start a complete new run. Inspect first with
+`node tools/release-regression/fixture-flag-status.mjs --config PRIVATE`, which prints expected and observed values,
+row version, grant digest, advisory-lock state and any legacy record. It exits 1 if anything would block a run. It
+never writes.
+
+### Legacy recovery tooling
+
+The durable flag-recovery design (branch `claude/voice-flag-recovery`, published but never merged) wrote records under
+`~/.spashtai-private/voice-flag-recovery` (or `voice.flagRecoveryDirectory`) and held a Postgres advisory lock while it
+changed the flag. Static stacks need none of that. Nothing in normal execution takes the lock or reads, writes or
+replays a record.
+
+- Detection is kept, because that branch can still be run against a fixture database. Any record for a stack's
+  database, any unreadable record, any live or unidentifiable owner lock, or a held advisory lock blocks the run as
+  unresolved ownership.
+- To clear one, run `fixture-flag-status.mjs` (add `--legacy-dir DIR` for any other directory that was used).
+  - If a record shows a recorded original, compare it with the policy table. Correct the flag manually only to the
+    **policy expectation**: a recorded original from a mutating run is history, not the target.
+  - Then archive the record outside the directory.
+  - An owner lock is cleared only after its process has ended.
+- A leftover without a record has no recoverable original. Nothing guesses one: set the policy value manually.
+
+The legacy `--recovery reconcile` and `resolve` commands were **not** carried over:
+
+- they replay recorded originals automatically, which static stacks must never do;
+- no record exists on this runner;
+- merged code never wrote one.
+
+### Disposable-database check (opt-in)
+
+`tools/release-regression/test-db/fixture-flags-postgres.test.mjs` is outside gate discovery. Run it only with
+`FIXTURE_FLAG_TEST_DATABASE_URL` naming a **throwaway** local `spashtai_regression_flagtest*` database, as a role that
+can create roles. It pushes the app schema and writes its own rows, including a temporary read-only role. Never point
+it at a fixture, shared or application database.
 
 The signing key is an Ed25519 private key, mode 600, outside the repository. Protect access to the runner
 and signing key: a person who can use that key can attest a release. Production trusts only its public
@@ -113,7 +200,10 @@ Older checkouts without this script must not be used to deploy.
 
 ### Advancing the trusted server from policy version 2 to version 3
 
-The installed verifier correctly rejects a new policy digest (this policy version 3 replaces the single-stack matrix). After the complete new-policy run passes, fetch
+The installed verifier correctly rejects a new policy digest. This policy version 3 replaces the single-stack matrix and
+requires signed fixture-flag evidence and per-case session identity. Policy v2 reports, and reports from the earlier v3
+draft without fixture-flag evidence (for example the unsigned Stage 5 runs at `2c8bcb6`), have a different digest and
+are rejected with an explicit message. They can never be upgraded. After the complete new-policy run passes, fetch
 the exact tested main commit on EC2 without changing its checkout. Extract **only** its `verify.mjs`,
 `gate.mjs`, `policy.mjs` and `production-role.mjs` into a private temporary verification directory using
 `git show FULL_SHA:path`; never accept a key or verifier from the report itself. Run that exact-commit
@@ -132,7 +222,8 @@ is a diagnostic; the deployment script always uses the fixed production trust-ke
 
 ### Provider-free development checks
 
-From the repository root, run `node --test tools/release-regression/test/*.test.mjs`.
+From the repository root, run `node --test tools/release-regression/test/*.test.mjs` (this includes the
+fixture-flag unit tests with a fake store).
 From `tools/voice-test-candidate`, run `npm run typecheck` and `npm test`. These use synthetic reports, ephemeral
 signing keys, local fixtures and stubbed providers; they neither start stacks nor certify real voice behavior.
 Never run `regression:test` or `voice:test` for a provider-free review, and never invoke `production-role.mjs`

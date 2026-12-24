@@ -19,6 +19,7 @@
       "livekit": "ws://localhost:7940",
       "apiLog": "/private/release-runner/primary/api.log",
       "agentLog": "/private/release-runner/primary/agent.log",
+      "fixtureDatabaseUrl": "postgresql://spashtai_flag_reader@127.0.0.1:55601/spashtai_regression_voice",
       "personal": {
         "authFile": "/private/release-runner/primary/personal.json",
         "manualAuthFile": "/private/release-runner/primary/manual-personal.json"
@@ -34,6 +35,7 @@
       "livekit": "ws://localhost:7955",
       "apiLog": "/private/release-runner/organization-manual/api.log",
       "agentLog": "/private/release-runner/organization-manual/agent.log",
+      "fixtureDatabaseUrl": "postgresql://spashtai_flag_reader@127.0.0.1:55602/spashtai_regression_voice",
       "organization": {
         "slug": "release-lab",
         "manualAuthFile": "/private/release-runner/organization-manual/manual-organization.json"

@@ -19,7 +19,7 @@ export function voiceProfiles(voice) {
   const authFiles = [], logs = [];
   const profiles = policy.matrix.map(scope => {
     const stack = voice[scope.stack], account = stack?.[scope.context];
-    const allowed = scope.stack === 'primary' ? ['target','api','livekit','apiLog','agentLog','personal','organization'] : ['target','api','livekit','apiLog','agentLog','organization'];
+    const allowed = scope.stack === 'primary' ? ['target','api','livekit','apiLog','agentLog','fixtureDatabaseUrl','personal','organization'] : ['target','api','livekit','apiLog','agentLog','fixtureDatabaseUrl','organization'];
     if (!stack || Object.keys(stack).some(key => !allowed.includes(key))) throw Error('Unknown voice stack configuration');
     const keys = scope.context === 'personal' ? ['authFile','manualAuthFile'] : scope.stack === 'primary' ? ['slug','authFile'] : ['slug','manualAuthFile'];
     if (!account || Object.keys(account).sort().join(',') !== keys.sort().join(',')) throw Error('Missing or unexpected voice account configuration');

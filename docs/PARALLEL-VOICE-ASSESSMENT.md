@@ -1,5 +1,9 @@
 # Can Personal and organization voice groups run in parallel? (assessment, 2026-12-23)
 
+> **Update (2026-12-24):** the global-flag blocker below describes origin/main's `voice-matrix.mjs`. Branch
+> `claude/static-stack-flag-evidence` replaces it with static per-stack fixtures and signed, read-only flag evidence
+> (`docs/STATIC-STACK-FLAG-EVIDENCE.md`). Execution stays sequential, and the resource findings below still apply.
+
 **Verdict: unsafe on current resources. Plausibly safe after the changes listed below, but only after one
 bounded, owner-approved experiment.**
 

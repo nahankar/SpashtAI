@@ -107,12 +107,19 @@ export function validateVoice(report, options) {
   }
   if (scenario === 'manual-interview' && !required.some(c => c.name === 'manual_controls_outcomes' && c.status === 'passed')) throw Error('Manual controls evidence missing');
   if ((report.interviewMode ?? null) !== mode) throw Error('Wrong Interview mode');
-  return { scenario, mode: report.interviewMode ?? null, passed: required.length };
+  // The app session this case created and when it ran: they bind the signed fixture-flag observations to it.
+  const sessionId = report.identifiers?.sessionId, startedAt = report.startedAt, endedAt = report.endedAt;
+  if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_-]{6,128}$/.test(sessionId) || !isoTime(startedAt) || !isoTime(endedAt) || Date.parse(startedAt) > Date.parse(endedAt))
+    throw Error('Voice report lacks its session identity or timing');
+  return { scenario, mode: report.interviewMode ?? null, passed: required.length, sessionId, startedAt, endedAt };
 }
+const isoTime = value => typeof value === 'string' && Number.isFinite(Date.parse(value));
 export function validatePayload(p, commit, now = Date.now()) {
   requireCommit(commit);
-  if (p.schema !== 1 || p.commit !== commit || p.policyDigest !== policyDigest || !/^[a-f0-9]{40}$/.test(p.tree ?? ''))
-    throw Error('Release report belongs to a different commit or required policy');
+  if (p.schema !== 1 || p.commit !== commit || !/^[a-f0-9]{40}$/.test(p.tree ?? '')) throw Error('Release report belongs to a different commit');
+  if (p.policyDigest !== policyDigest) throw Error(`Release report was produced under a different required policy. This commit requires policy v${policy.version} ` +
+    '(static fixture stacks with signed fixture-flag evidence). Earlier evidence, including policy v2 and any v3 draft without fixture-flag ' +
+    'evidence, is never accepted: rerun the complete suite');
   const start = Date.parse(p.startedAt), end = Date.parse(p.finishedAt);
   if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || end > now + 60_000 || now - start > policy.maxAgeHours * 3_600_000)
     throw Error('Release report is stale or has invalid timestamps');
@@ -135,13 +142,53 @@ export function validatePayload(p, commit, now = Date.now()) {
     for (const { scenario, mode } of scope.scenarios) {
       const entry = stages.get(voiceId(scope, scenario)).voice;
       if (!sameVoiceBinding(entry, binding) || entry.scenario !== scenario || entry.mode !== mode ||
-          entry.failFast !== true || !Number.isInteger(entry.passed) || entry.passed < 1)
+          entry.failFast !== true || !Number.isInteger(entry.passed) || entry.passed < 1 ||
+          typeof entry.sessionId !== 'string' || !isoTime(entry.startedAt) || !isoTime(entry.endedAt) ||
+          Date.parse(entry.startedAt) > Date.parse(entry.endedAt) || Date.parse(entry.startedAt) < start || Date.parse(entry.endedAt) > end)
         throw Error(`Wrong or incomplete voice evidence: ${voiceId(scope, scenario)}`);
     }
     return binding;
   });
   assertVoiceLayout(...bindings);
+  validateFixtureFlags(p.fixtureFlags, p.stages, start, end);
   return p;
+}
+// Signed per-stack observations of the fixture flag row (fixture-flags.mjs). Phase-major order: every stack before
+// voice testing, then every stack before signing. Each must match the policy expectation; the two observations of
+// a stack must show the same database, row version (xmin), updatedAt, values and grant set; the before-signing
+// observation lists exactly that stack's voice sessions, which the runner found in that database.
+function validateFixtureFlags(entries, stages, start, end) {
+  const f = policy.fixtureFlag, stacks = Object.keys(f.expected);
+  const order = f.phases.flatMap(phase => stacks.map(stack => [phase, stack]));
+  if (!Array.isArray(entries) || entries.length !== order.length || entries.some((e, i) => e?.phase !== order[i][0] || e?.stack !== order[i][1]))
+    throw Error(`Fixture-flag evidence is missing or incomplete (required by policy v${policy.version})`);
+  let previous = start;
+  for (const e of entries) {
+    const at = Date.parse(e.checkedAt), exp = f.expected[e.stack], d = e.database;
+    if (!Number.isFinite(at) || at < previous || at > end || !['hidden', 'enabled', 'disabled'].every(k => typeof e[k] === 'boolean') ||
+        !['EVERYONE', 'SELECTED_USERS'].includes(e.audience) || !isoTime(e.updatedAt) || !/^\d+$/.test(e.xmin ?? '') ||
+        !Number.isInteger(e.grantCount) || e.grantCount < 0 || !/^[a-f0-9]{64}$/.test(e.grants ?? '') ||
+        d?.host !== 'loopback' || !/^\d+$/.test(d?.port ?? '') || !/^[A-Za-z0-9_]+$/.test(d?.database ?? ''))
+      throw Error(`Fixture-flag evidence is invalid: ${e.phase} ${e.stack}`);
+    if (Object.keys(exp).some(k => e[k] !== exp[k])) throw Error(`Fixture flag was not at the policy expectation: ${e.phase} ${e.stack}`);
+    previous = at;
+  }
+  const cases = stages.filter(s => s.voice?.scenario).map(s => s.voice);
+  const firstCase = Math.min(...cases.map(c => Date.parse(c.startedAt))), lastCase = Math.max(...cases.map(c => Date.parse(c.endedAt)));
+  if (new Set(cases.map(c => c.sessionId)).size !== cases.length) throw Error('Voice cases must each have their own session');
+  const databases = new Set();
+  for (const stack of stacks) {
+    const before = entries.find(e => e.phase === 'before-voice' && e.stack === stack), after = entries.find(e => e.phase === 'before-signing' && e.stack === stack);
+    if (JSON.stringify(before.database) !== JSON.stringify(after.database) ||
+        ['hidden', 'enabled', 'disabled', 'audience', 'updatedAt', 'xmin', 'grantCount', 'grants'].some(k => before[k] !== after[k]))
+      throw Error(`Fixture flag changed during the run: ${stack}`);
+    if (Date.parse(before.checkedAt) >= firstCase || Date.parse(after.checkedAt) <= lastCase) throw Error(`Fixture-flag observations must bracket every voice case: ${stack}`);
+    const sessions = cases.filter(c => c.stack === stack).map(c => c.sessionId).sort();
+    if (before.sessions !== undefined || JSON.stringify(after.sessions) !== JSON.stringify(sessions) || !sessions.length)
+      throw Error(`Fixture-flag evidence is not bound to the stack's voice sessions: ${stack}`);
+    databases.add(JSON.stringify(before.database));
+  }
+  if (databases.size !== stacks.length) throw Error('Each stack needs its own fixture database');
 }
 export function signReport(payload, privatePem) {
   validatePayload(payload, payload.commit);
