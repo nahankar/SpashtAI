@@ -52,7 +52,7 @@ from text_sanitize import (
     strip_internal_blocks,
 )
 from voice_backends import VoiceBackendConfig, apply_turn_detection_update, build_session, metadata_label
-from session_errors import attach_session_error_reporting
+from session_errors import attach_session_error_reporting, publish_session_error
 from hush_audio import HushRuntime, prepare_hush_audio
 from backend_profiles import BackendProfile, SttMode, profile_for
 from elevate_live_words import LiveWordEvidenceCollector
@@ -2087,10 +2087,19 @@ async def entrypoint(ctx: JobContext):
                     logger.warning("Recognition state could not be published")
             asyncio.create_task(_publish())
 
+        recognition_notices: set = set()
+
+        def _report_recognition_unavailable() -> None:
+            # Lasting recognizer failure: the public code the learner saw before supervision kept the session open.
+            task = asyncio.create_task(publish_session_error(ctx.room, "SPEECH_INPUT_UNAVAILABLE"))
+            recognition_notices.add(task)
+            task.add_done_callback(recognition_notices.discard)
+
         recognition = (
             ElevateRecognition.from_environment(
                 turn_index=lambda: _current_user_turn_index(),
                 publish_state=_publish_recognition_state,
+                report_unavailable=_report_recognition_unavailable,
             )
             if supervision_applies(effective_backend, voice_cfg.stt_provider) else None
         )

@@ -26,7 +26,7 @@ export interface ComponentProvenance {
   headMovedAt?: string
   status: 'verified' | 'unverified' | 'unknown'
   basis: string
-  /** Non-secret targeting values (LIVEKIT_URL, SERVER_URL, VITE_API_BASE_URL) with where they came from. */
+  /** Non-secret targeting values (LIVEKIT_URL, SERVER_URL, VITE_API_BASE_URL; DATABASE_URL as a credential-free identity) with where they came from. */
   targets?: Record<string, { value: string; source: string }>
   recoveryFaultActive?: boolean
 }
@@ -170,10 +170,21 @@ function inspectProcess(component: ComponentProvenance['component'], pid: number
   const agent = component === 'agent'
   const { SPASHTAI_DEV_STT_FAULT: fault, ...targets } = effectiveTargets(pid, cwd,
     agent ? [...keys, 'SPASHTAI_DEV_STT_FAULT'] : keys, exec)
+  // The API's database is recorded as an identity only: credentials, query and fragment never leave this function.
+  if (targets.DATABASE_URL) targets.DATABASE_URL = { value: databaseIdentityUrl(targets.DATABASE_URL.value), source: targets.DATABASE_URL.source }
   const base = { component, endpoint, pid, sourceDir: cwd ?? undefined, branch: git?.branch, commit: git?.commit, dirty: git?.dirty,
     processStartedAt, headMovedAt: git?.headMovedAt, targets, ...(agent ? { recoveryFaultActive: Boolean(fault?.value.trim()) } : {}) }
   const start = git?.top && cwd && processStartedAt ? startRevision(git.top, cwd, processStartedAt, exec) : null
   return { ...base, ...judge({ ...base, start }) }
+}
+
+/** `postgresql://host:port/database` without user, password, query or fragment; `unparseable` otherwise. */
+export function databaseIdentityUrl(value: string): string {
+  try {
+    const u = new URL(value)
+    if (!['postgresql:', 'postgres:'].includes(u.protocol)) return 'unparseable'
+    return `${u.protocol}//${u.hostname}${u.port ? `:${u.port}` : ''}${u.pathname}`
+  } catch { return 'unparseable' }
 }
 
 /** Agent workers have no fixed port: find `main.py` workers whose effective LIVEKIT_URL is the target LiveKit. */
@@ -211,7 +222,7 @@ export function inspectStack(opts: { targetUrl: string; apiUrl?: string; livekit
     out.push(inspectProcess(component, pid, endpoint, keys, exec))
   }
   add('web', opts.targetUrl, ['VITE_API_BASE_URL'])
-  add('api', opts.apiUrl, ['LIVEKIT_URL', 'SERVER_URL', 'PORT'])
+  add('api', opts.apiUrl, ['LIVEKIT_URL', 'SERVER_URL', 'PORT', 'DATABASE_URL'])
   if (opts.livekitUrl && isLocal(opts.livekitUrl)) {
     const agents = findAgents(opts.livekitUrl, exec)
     if (agents.length) out.push(...agents)

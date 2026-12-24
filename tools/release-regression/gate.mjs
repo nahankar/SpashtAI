@@ -85,6 +85,17 @@ export function validateVoiceApplication(application, { commit, root, target, ap
       throw Error(`Wrong stack binding or active fault: ${component}`);
   }
   if (new Set(application.map(item => item.pid)).size !== 3) throw Error('Voice components require separate processes');
+  return { database: databaseIdentity(application.find(a => a.component === 'api').targets?.DATABASE_URL?.value) };
+}
+// The database the running API was started with (its effective DATABASE_URL, recorded by the voice tool without
+// credentials): a loopback postgresql URL naming one database. Fixture-flag observations must be of this database.
+const LOOPBACK_HOSTS = ['localhost', '127.0.0.1', '[::1]'];
+export function databaseIdentity(value) {
+  let u;
+  try { u = new URL(value); } catch { throw Error('Voice evidence lacks the API database identity'); }
+  if (!['postgresql:', 'postgres:'].includes(u.protocol) || !LOOPBACK_HOSTS.includes(u.hostname) || u.username || u.password || u.search || u.hash ||
+      !/^\/[A-Za-z0-9_]+$/.test(u.pathname)) throw Error('Voice evidence lacks the API database identity');
+  return { host: 'loopback', port: u.port || '5432', database: u.pathname.slice(1) };
 }
 export function validateVoice(report, options) {
   const { commit, workspace, target, scenario, mode } = options;
@@ -92,7 +103,7 @@ export function validateVoice(report, options) {
       report.workspace !== workspace || report.finish?.ended !== true)
     throw Error('Voice outcome, scenario, target, workspace or completion does not match');
   if (report.tool?.commit !== commit || report.tool?.dirty !== false) throw Error('Voice tool must be clean at the release commit');
-  validateVoiceApplication(report.application, options);
+  const { database } = validateVoiceApplication(report.application, options);
   if (report.checks?.some(c => c.name.startsWith('local_recovery_probe_'))) throw Error('Recovery probes are forbidden in the release matrix');
   if (new Set(report.checks?.map(c => c.name)).size !== report.checks?.length) throw Error('Duplicate voice checks');
   if (report.missingEvidence?.length || report.errors?.length) throw Error('Voice evidence has unresolved errors or missing artifacts');
@@ -111,7 +122,7 @@ export function validateVoice(report, options) {
   const sessionId = report.identifiers?.sessionId, startedAt = report.startedAt, endedAt = report.endedAt;
   if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_-]{6,128}$/.test(sessionId) || !isoTime(startedAt) || !isoTime(endedAt) || Date.parse(startedAt) > Date.parse(endedAt))
     throw Error('Voice report lacks its session identity or timing');
-  return { scenario, mode: report.interviewMode ?? null, passed: required.length, sessionId, startedAt, endedAt };
+  return { scenario, mode: report.interviewMode ?? null, passed: required.length, sessionId, startedAt, endedAt, database };
 }
 const isoTime = value => typeof value === 'string' && Number.isFinite(Date.parse(value));
 export function validatePayload(p, commit, now = Date.now()) {
@@ -144,6 +155,7 @@ export function validatePayload(p, commit, now = Date.now()) {
       if (!sameVoiceBinding(entry, binding) || entry.scenario !== scenario || entry.mode !== mode ||
           entry.failFast !== true || !Number.isInteger(entry.passed) || entry.passed < 1 ||
           typeof entry.sessionId !== 'string' || !isoTime(entry.startedAt) || !isoTime(entry.endedAt) ||
+          entry.database?.host !== 'loopback' || !/^\d+$/.test(entry.database?.port ?? '') || !/^[A-Za-z0-9_]+$/.test(entry.database?.database ?? '') ||
           Date.parse(entry.startedAt) > Date.parse(entry.endedAt) || Date.parse(entry.startedAt) < start || Date.parse(entry.endedAt) > end)
         throw Error(`Wrong or incomplete voice evidence: ${voiceId(scope, scenario)}`);
     }
@@ -168,7 +180,8 @@ function validateFixtureFlags(entries, stages, start, end) {
     if (!Number.isFinite(at) || at < previous || at > end || !['hidden', 'enabled', 'disabled'].every(k => typeof e[k] === 'boolean') ||
         !['EVERYONE', 'SELECTED_USERS'].includes(e.audience) || !isoTime(e.updatedAt) || !/^\d+$/.test(e.xmin ?? '') ||
         !Number.isInteger(e.grantCount) || e.grantCount < 0 || !/^[a-f0-9]{64}$/.test(e.grants ?? '') ||
-        d?.host !== 'loopback' || !/^\d+$/.test(d?.port ?? '') || !/^[A-Za-z0-9_]+$/.test(d?.database ?? ''))
+        d?.host !== 'loopback' || !/^\d+$/.test(d?.port ?? '') || !/^[A-Za-z0-9_]+$/.test(d?.database ?? '') ||
+        !/^\d+$/.test(e.server?.systemIdentifier ?? '') || !/^\d+$/.test(e.server?.databaseOid ?? ''))
       throw Error(`Fixture-flag evidence is invalid: ${e.phase} ${e.stack}`);
     if (Object.keys(exp).some(k => e[k] !== exp[k])) throw Error(`Fixture flag was not at the policy expectation: ${e.phase} ${e.stack}`);
     previous = at;
@@ -176,19 +189,23 @@ function validateFixtureFlags(entries, stages, start, end) {
   const cases = stages.filter(s => s.voice?.scenario).map(s => s.voice);
   const firstCase = Math.min(...cases.map(c => Date.parse(c.startedAt))), lastCase = Math.max(...cases.map(c => Date.parse(c.endedAt)));
   if (new Set(cases.map(c => c.sessionId)).size !== cases.length) throw Error('Voice cases must each have their own session');
-  const databases = new Set();
+  const databases = new Set(), servers = new Set();
   for (const stack of stacks) {
     const before = entries.find(e => e.phase === 'before-voice' && e.stack === stack), after = entries.find(e => e.phase === 'before-signing' && e.stack === stack);
-    if (JSON.stringify(before.database) !== JSON.stringify(after.database) ||
+    if (JSON.stringify(before.database) !== JSON.stringify(after.database) || JSON.stringify(before.server) !== JSON.stringify(after.server) ||
         ['hidden', 'enabled', 'disabled', 'audience', 'updatedAt', 'xmin', 'grantCount', 'grants'].some(k => before[k] !== after[k]))
       throw Error(`Fixture flag changed during the run: ${stack}`);
     if (Date.parse(before.checkedAt) >= firstCase || Date.parse(after.checkedAt) <= lastCase) throw Error(`Fixture-flag observations must bracket every voice case: ${stack}`);
-    const sessions = cases.filter(c => c.stack === stack).map(c => c.sessionId).sort();
+    const stackCases = cases.filter(c => c.stack === stack), sessions = stackCases.map(c => c.sessionId).sort();
+    // Every case's API was started against the database observed here (not merely a database containing its session).
+    if (stackCases.some(c => JSON.stringify(c.database) !== JSON.stringify(before.database)))
+      throw Error(`Voice cases on ${stack} used a different database from the one whose fixture flag was observed`);
     if (before.sessions !== undefined || JSON.stringify(after.sessions) !== JSON.stringify(sessions) || !sessions.length)
       throw Error(`Fixture-flag evidence is not bound to the stack's voice sessions: ${stack}`);
-    databases.add(JSON.stringify(before.database));
+    databases.add(JSON.stringify(before.database)); servers.add(JSON.stringify(before.server));
   }
-  if (databases.size !== stacks.length) throw Error('Each stack needs its own fixture database');
+  // Distinct endpoints AND distinct server/database identities: two ports forwarding to one database are refused.
+  if (databases.size !== stacks.length || servers.size !== stacks.length) throw Error('Each stack needs its own fixture database');
 }
 export function signReport(payload, privatePem) {
   validatePayload(payload, payload.commit);

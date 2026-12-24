@@ -1,7 +1,9 @@
 # Static fixture stacks with signed fixture-flag evidence (integration record, 2026-12-24)
 
 Status: **implemented and verified with provider-free and disposable-database tests only.**
-It has not been pushed, merged, release-validated, signed or deployed. No paid voice run was made for it.
+It is pushed for review on `claude/static-stack-flag-evidence`. It is not merged, release-validated, signed or deployed,
+and no paid voice run was made for it. The *Review against origin/main* section below records the 2026-12-24 review and
+its corrections.
 
 ## Base
 
@@ -69,11 +71,15 @@ fixed trust key and `infra/ec2/deploy.sh` are unchanged. The production verifier
     `f|t|t|SELECTED_USERS`, each with one grant.
   - Both match the policy. `enabled` differs from what an older note described and is ignored by the app
     (`apps/server/src/interviews/practice/access.ts`), so it is recorded but not compared.
-- **Write detection.** README, *What the write detection shows, and its limits*, gives the claim and its limits.
-  - The claim is no committed write to the flag row between the two observations.
-  - A grant added and removed in between is not detected; the test demonstrates this.
-  - Other tables are not covered.
-  - Snapshot equality alone is not treated as proof.
+- **Write detection.** README, *What the write detection shows, and its limits*, gives the exact claim.
+  - `xmin` identifies the last writing transaction or subtransaction. It is not a count or a history: several writes in
+    one transaction leave one value.
+  - **The claim:** equal values mean no transaction committed a new version of the row between the observations.
+  - **Not detected:** a grant added and removed in between; other tables; uncommitted writes; 32-bit id reuse.
+  - **Maintenance:** `VACUUM FULL`, `CLUSTER` and `FREEZE` keep `xmin`. Each case is measured.
+- **Stack/database binding.** The API process's configured database (credential-free identity) must equal the
+  observed fixture database. The two stacks need distinct server identities. Sessions must have started within their
+  case windows. A session's presence alone is supporting evidence only.
 - **Legacy recovery.** Only read-only detection and a status tool were carried over.
   - `reconcile` and `resolve` were dropped. They automatically replay recorded originals, which a static stack must
     never do.
@@ -102,6 +108,52 @@ fixed trust key and `infra/ec2/deploy.sh` are unchanged. The production verifier
   agent, browser, candidate speech-to-text, Ollama) and `docker stats` for each stack's containers every 5 s.
   Report peak and p95 per case type. Do this before any parallel design is reconsidered.
 
+## Review against origin/main (2026-12-24)
+
+Fresh `origin/main` was still `64111de`. The branch is `64111de` plus `df590e2`, merge `2c8bcb6`, `b5652a7`, and the
+review corrections.
+
+**Release tooling** (`tools/release-regression`, `tools/test-coordinator` tests, `tools/voice-test-candidate`):
+
+- **Corrected (material): the documentation overstated write detection.**
+  - It said table rewrites change `xmin` and fail closed. Measured: `VACUUM FULL`, `CLUSTER` and `FREEZE` all keep
+    `xmin`.
+  - It implied a per-write guarantee. The precise guarantee is now documented, and the disposable test covers:
+    several updates in one transaction; savepoints; rollback; maintenance; the grant add-and-remove limit.
+- **Corrected (material): an observation read the row and grants in separate snapshots.** It now reads them in one
+  read-only `REPEATABLE READ` transaction. A test proves both properties: the snapshot stays fixed and writes are
+  refused.
+- **Corrected (material): database binding rested on session presence.** Both stacks are cloned from one source, and
+  a later copy would contain the sessions too. Added:
+  - the API process's configured `DATABASE_URL` identity, recorded by the voice tool without credentials and signed per
+    case;
+  - a check of that identity at preflight, before any case runs, and again at signing and verification;
+  - server identity (`system_identifier`, database OID) per observation, unchanged within a stack and distinct across
+    stacks. The live Stage 5 stacks are distinct (read-only check);
+  - session start times within each case window.
+- **Remaining limit.** The binding shows the API's configuration at start, not every connection.
+- **Unchanged:** mandatory stages, freshness, commit/tree binding, signatures, trust key, `deploy.sh` and `verify.mjs`.
+
+**Inherited application changes** (`2c8bcb6`: `apps/agent` only):
+
+- **Scope.** 7 production files (+975/−362) and 5 test files. `apps/server`, `apps/web`, `packages` and `infra/` are
+  unchanged.
+- **Material, corrected: a lasting Elevate recognizer failure was silent.**
+  - Supervision (`supervised_stt.py`) marks recognizer errors recoverable, so the SDK no longer closes the session or
+    reports `SPEECH_INPUT_UNAVAILABLE`.
+  - Elevate then showed "Recovering…" indefinitely, for example on expired credentials or an access denial.
+  - `elevate_recognition.py` now reports the public code once, if recognition stays unavailable for 20 s without
+    recovering. The existing web failure message is shown.
+  - Tests cover the report, recovery within the bound, a single report, the payload and the wiring.
+- **Minor, documented.**
+  - Development fault injection (`dev_stt_fault`) relies on `ENVIRONMENT=production` alone. The production agent's
+    `LIVEKIT_URL` is loopback, so the host check adds nothing there. It should require an explicit development opt-in.
+  - Elevate recovery notes can attach to the next turn, or be dropped when the session ends before that turn commits.
+    This affects metrics only.
+  - Elevate does not tell the learner about lost speech seconds, unlike Interview.
+- **Verified high-risk areas:** bounded stream swap and teardown, sanitized logs, unknown turn metrics accepted by the
+  server, the web's recovering/ready states, supervision scope, and bounded Interview save blocking.
+
 ## Unresolved, separate blocker: Elevate learner non-completion
 
 - **Blocked release.** Release `478dfe1e` at `2c8bcb6` stopped at `voice-personal-elevate-learner`: inconclusive,
@@ -111,15 +163,39 @@ fixed trust key and `infra/ec2/deploy.sh` are unchanged. The production verifier
   - Coach latency was normal, and every earlier preflight and case passed.
 - **Earlier occurrences.** The same signature occurred at `6e76f00`, and `max_duration` stops occurred on 2026-12-22.
   Passing runs take 4–8 turns.
-- **Cause unknown.** The observed turn-limit stop does **not** establish the ultimate cause.
-- **Not addressed here.** The flag design does not affect it. Completion checks were not weakened, limits were not
-  extended, and no diagnostic run was made. It must be diagnosed separately before a complete release can pass.
+- **Diagnosis (2026-12-24, existing evidence only).**
+  - **Coach behaviour.** In `478dfe1e`, the coach followed the clarity template through round 2 and its reflection.
+    It then asked a second, pace-driven reflection at T5 ("manage your pace better") instead of moving to WRAP-UP.
+    At T6 it opened a new exercise itself ("What would you like to focus on next"), which the learner accepted. No
+    later coach turn mentions completion or a summary.
+  - **Application.** The clarity template asks for WRAP-UP after the final round (`apps/agent/exercise_templates.py`,
+    around line 800). The agent tracks no exercise progress, so completion rests on the model following the text.
+    After every learner turn, a `[LIVE METRICS]` system message (`main.py` around line 826) tells the model to coach
+    immediately and reports pace. Both off-template turns are pace-driven. The server sets `endedAt` only when the
+    learner leaves, which the tool did.
+  - **Test tool.** It worked correctly: completion is checked before the turn limit, and no closing was missed.
+    Limitation: at the limit it stops listening, so the coach's reply to the final turn is never heard. That was not
+    the cause here.
+  - **Different cause.** The other `max_turns` (F5r2) and `app_silent` (F5r) runs were test-machine audio starvation:
+    hundreds of filled stream gaps and garbled coach audio, with clean saved app text. The foreground rerun passed.
+- **Smallest supported fix (not implemented here; it changes coaching behaviour).**
+  - In `CoachingAgent.on_user_turn_completed`, keep a per-session step counter that advances only on substantive
+    learner turns.
+  - Add an authoritative progress message next to LIVE METRICS: "ask the one-sentence summary" after the last
+    reflection, then "deliver the closing; ask nothing".
+  - Reword LIVE METRICS so metrics shape feedback but never add a question, retry or exercise.
+  - Completion checks and limits stay unchanged.
+- **Tests.** An agent unittest replays the `478dfe1e` learner turns and asserts each cue. Clarification turns must not
+  advance the step. A template test forbids open-ended "focus on next".
+- **Evidence still needed.** The agent startup log for `478dfe1e` (only a tail was captured) would confirm the prompt
+  source and length. After the fix, one authorised fault-free Elevate run must show the cue at each step.
 
 ## Remaining migration requirements
 
 1. **Private release config.** Add `voice.primary.fixtureDatabaseUrl` and `voice.organizationManual.fixtureDatabaseUrl`,
    each a loopback URL to that stack's own database. Ideally use a read-only role with `SELECT` on
-   `PlatformFeatureFlag`, `UserFeatureGrant` and `Session`.
+   `PlatformFeatureFlag`, `UserFeatureGrant` and `Session`. The identity (loopback, port, database name) must equal the
+   running API's own `DATABASE_URL`, which the voice tool now records without credentials.
 2. **Stack provisioning.** The provisioning script must set each stack's flag to the policy value and must not run during
    a release. The current Stage 5 stacks already match.
 3. **Pre-run check.** Run `fixture-flag-status.mjs --config PRIVATE` before a release. It must exit 0.

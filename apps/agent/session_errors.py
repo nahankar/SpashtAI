@@ -31,17 +31,22 @@ def public_error_code(event):
             "tts_error": "SPEECH_OUTPUT_UNAVAILABLE"}.get(kind, "VOICE_SERVICE_UNAVAILABLE")
 
 
+async def publish_session_error(room, code):
+    """Deliver one public failure code (never provider detail) to the learner's client."""
+    try:
+        await room.local_participant.publish_data(json.dumps({
+            "type": "session_error", "code": code, "timestamp": int(time.time() * 1000),
+        }).encode(), topic="lk.control", reliable=True)
+    except Exception:
+        logger.warning("Could not deliver session error notification (%s)", code)
+
+
 def attach_session_error_reporting(session, room):
     """Observe SDK failures; do not modify microphone or conversation state."""
     tasks = set()
 
     async def publish(code):
-        try:
-            await room.local_participant.publish_data(json.dumps({
-                "type": "session_error", "code": code, "timestamp": int(time.time() * 1000),
-            }).encode(), topic="lk.control", reliable=True)
-        except Exception:
-            logger.warning("Could not deliver session error notification (%s)", code)
+        await publish_session_error(room, code)
 
     @session.on("error")
     def on_error(event):

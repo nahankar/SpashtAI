@@ -2,9 +2,12 @@
 
 The learner's recognizer stream is replaced when it stops returning results for voiced input, fails or ends early
 (see recognition_supervisor). While recognition stays unavailable the learner sees the existing 'Recovering...'
-session state, and 'Ready' once results resume. Each user turn a restart touched keeps a recognition_integrity
+session state, and 'Ready' once results resume. Supervision keeps provider errors from closing the session, so a
+failure that does not recover within UNAVAILABLE_NOTICE_SECONDS is reported once as the public SPEECH_INPUT_UNAVAILABLE
+code (what a non-recoverable recognizer error reported before supervision). Each user turn a restart touched keeps a recognition_integrity
 note in its stored turn metrics: counts and seconds only, never words or audio.
 """
+import asyncio
 import logging
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 
@@ -13,6 +16,7 @@ from recognition_supervisor import (
 )
 
 logger = logging.getLogger("spashtai-agent.recognition")
+UNAVAILABLE_NOTICE_SECONDS = 20.0   # 'unavailable' already means repeated replacements without progress
 
 
 def supervision_applies(effective_backend: str | None, stt_provider: str | None) -> bool:
@@ -23,8 +27,13 @@ def supervision_applies(effective_backend: str | None, stt_provider: str | None)
 
 class ElevateRecognition:
     def __init__(self, *, turn_index: Callable[[], int], publish_state: Callable[[str], None],
-                 watch: RecognizerWatch | None = None, fault: str | None = None):
+                 watch: RecognizerWatch | None = None, fault: str | None = None,
+                 report_unavailable: Callable[[], None] | None = None, notice_after: float = UNAVAILABLE_NOTICE_SECONDS):
         self.watch = watch or RecognizerWatch()
+        self._report_unavailable = report_unavailable
+        self._notice_after = notice_after
+        self._notice = None
+        self.reported_unavailable = False
         self.fault = fault
         self._turn_index = turn_index
         self._publish_state = publish_state
@@ -77,11 +86,37 @@ class ElevateRecognition:
             note["unavailable"] = True
             self.unavailable = True
             self._publish_state("recovering")
+            self._schedule_notice()
         elif kind == "recovered":
             note["recovered"] = True
             self.unavailable = False
+            self._cancel_notice()
             self._publish_state("ready")
         logger.info("elevate_recognition %s turn=%d restarts=%d lost_s=%.1f", kind, index, note["restarts"], note["lostSeconds"])
+
+    def _schedule_notice(self) -> None:
+        if self._report_unavailable is None or self.reported_unavailable or self._notice is not None:
+            return
+        try:
+            self._notice = asyncio.get_running_loop().call_later(self._notice_after, self._notify_unavailable)
+        except RuntimeError:   # no running loop (synchronous callers): report at once rather than never
+            self._notify_unavailable()
+
+    def _cancel_notice(self) -> None:
+        if self._notice is not None:
+            self._notice.cancel()
+            self._notice = None
+
+    def _notify_unavailable(self) -> None:
+        self._notice = None
+        if not self.unavailable or self.reported_unavailable:
+            return
+        self.reported_unavailable = True
+        logger.warning("elevate_recognition unavailable beyond %.0fs; learner told SPEECH_INPUT_UNAVAILABLE", self._notice_after)
+        try:
+            self._report_unavailable()
+        except Exception:
+            logger.warning("Recognition failure notice could not be sent")
 
     async def supervise(self, audio: AsyncIterable, open_stream: Callable[[AsyncIterable], AsyncIterable]) -> AsyncIterator:
         """Yield recognizer events for `audio`, replacing a stream that stops responding. Each stream is opened

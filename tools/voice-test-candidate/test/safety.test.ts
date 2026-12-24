@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { apiOriginGuard } from '../src/browser/guard.js'
 import { AppApi, BlockedError, type Check } from '../src/adapters/types.js'
 import { accessItems, defaultCoverage, readLog, registrationItem, targetingItems } from '../src/preflight.js'
-import { findAgents, gitState, judge, sameUrl, type ComponentProvenance } from '../src/provenance.js'
+import { databaseIdentityUrl, findAgents, gitState, inspectStack, judge, sameUrl, type ComponentProvenance } from '../src/provenance.js'
 import { classify } from '../src/report/report.js'
 import { Evidence } from '../src/report/evidence.js'
 import { settings, workflowOutcome } from '../src/workflow.js'
@@ -204,6 +204,25 @@ describe('release provenance fault detection', () => {
     expect(agents).toHaveLength(1)
     expect(agents[0].recoveryFaultActive).toBe(Boolean(fault))
     expect(agents[0].targets).not.toHaveProperty('SPASHTAI_DEV_STT_FAULT')
+  })
+})
+
+describe('release provenance records the API database as a credential-free identity', () => {
+  it('reads the effective DATABASE_URL of the listening API and strips user, password and query', () => {
+    const exec = (cmd: string, args: string[]) => {
+      if (cmd === 'lsof' && args[1] === '-iTCP:4610') return '321'
+      if (cmd === 'ps' && args[0] === 'eww') return 'node dist/index.js DATABASE_URL=postgresql://app:s3cret-value@localhost:55601/spashtai_regression_voice?schema=public LIVEKIT_URL=ws://localhost:7940'
+      return ''
+    }
+    const api = inspectStack({ targetUrl: 'http://localhost:5683/', apiUrl: 'http://localhost:4610/' }, exec).find(c => c.component === 'api')!
+    expect(api.targets?.DATABASE_URL).toEqual({ value: 'postgresql://localhost:55601/spashtai_regression_voice', source: 'process environment' })
+    expect(JSON.stringify(api)).not.toContain('s3cret-value')
+    expect(JSON.stringify(api)).not.toContain('app:')
+  })
+  it('never passes through a non-postgres or unparseable value', () => {
+    expect(databaseIdentityUrl('mysql://u:p@localhost/x')).toBe('unparseable')
+    expect(databaseIdentityUrl('not a url p@ss')).toBe('unparseable')
+    expect(databaseIdentityUrl('postgres://u:p@127.0.0.1/db#frag')).toBe('postgres://127.0.0.1/db')
   })
 })
 

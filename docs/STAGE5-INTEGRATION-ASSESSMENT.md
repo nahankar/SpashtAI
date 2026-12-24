@@ -10,8 +10,11 @@ This document is a scope record, not a readiness claim, and does not import the 
 - **Recognition recovery and supervision for Elevate.** `elevate_recognition.py` and the shared
   `recognition_supervisor.py` (Interview's supervisor moved out of `interview_audio.py`, which re-exports its public
   names), replay-boundary integrity, and unresolved-tail protection when finishing. `main.py` was three-way
-  integrated from the recognition-only delta `86921a0..033a858`; production sanitization and provider-error handling
-  are unchanged. Later dev recovery-hook fixes in the supervisor are included.
+  integrated from the recognition-only delta `86921a0..033a858`; production sanitization is unchanged. **Correction
+  (2026-12-24 review):** provider-error handling did change for Elevate. Supervision marks recognizer errors
+  recoverable, so a lasting failure no longer closed the session or told the learner. Branch
+  `claude/static-stack-flag-evidence` restores a bounded `SPEECH_INPUT_UNAVAILABLE` notice
+  (`elevate_recognition.py`). Later dev recovery-hook fixes in the supervisor are included.
 - **Candidate-tool hardening** (`tools/voice-test-candidate`): explicit API binding, chunk/playback failure
   propagation, bounded cancellation and cleanup, untracked-source provenance, scoped recovery probes, resumed-transcript
   coverage, strict candidate JSON decisions with one bounded format repair, `--fail-fast`. No automatic voice-case retry.

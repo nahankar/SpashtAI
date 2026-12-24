@@ -106,22 +106,46 @@ case. `gate.mjs` checks all of this again when signing and when verifying.
 
 **What the write detection shows, and its limits.**
 
-- Each observation records the row's Postgres `xmin`, the transaction that wrote the current row version, alongside
-  `updatedAt`.
-- Any committed `UPDATE` of the row, or a `DELETE` and re-insert, creates a new `xmin`. That includes raw SQL that
-  leaves `updatedAt` alone, a write of identical values, and a change and change-back. Row locks (`SELECT … FOR SHARE`)
-  do not.
-- So equal `xmin` values at both observations show that **no committed write to the flag row** happened in between.
-  The opt-in disposable-database test measures each of these cases.
-- It is not proof of more than that:
-  - **Grants are compared as a digest of (user, `xmin`) at both points.** A grant added and removed again between
-    them leaves no trace (the test demonstrates this).
-  - **Writes to other tables are not covered.** That includes workspace, product or account settings that also shape
-    a case.
-  - **Uncommitted or rolled-back writes leave no trace.** That is harmless, because no reader saw them.
-  - **The check proves nothing for a stack it did not observe.**
-- Table rewrites (`VACUUM FULL`, `CLUSTER`, dump/restore) change `xmin` too and fail the run closed. Do not run them on
-  fixture databases during a release.
+- Each observation reads one read-only `REPEATABLE READ` snapshot containing:
+  - the row's Postgres `xmin`, which is the transaction or subtransaction that created the visible row version;
+  - `updatedAt`;
+  - each grant's (user, `xmin`);
+  - the server identity (`system_identifier` and database OID).
+- **`xmin` is not a write counter or a history.**
+  - Several updates in one transaction leave one `xmin`, and nobody else ever sees that transaction's intermediate
+    states.
+  - It is reliable for one thing: a committed `UPDATE`, or a `DELETE` and re-insert, creates a version stamped with
+    the writer's id. A transaction that already committed the version seen first cannot write again.
+- **The guarantee.** If both observations show the same `xmin`, no transaction committed a new version of the row
+  between them. That includes raw SQL that leaves `updatedAt` alone, writes of identical values, and a change and
+  change-back, whether in one transaction or several.
+- **Not detected:**
+  - a grant added and removed again between the observations, because the digest shows the set only at those two
+    points;
+  - writes to other tables;
+  - uncommitted or rolled-back writes, which no reader saw;
+  - reuse of a 32-bit transaction id, which needs about four billion transactions in between.
+- **Maintenance:**
+  - row locks, `VACUUM`, `VACUUM FREEZE`, `VACUUM FULL` and `CLUSTER` keep `xmin` and are correctly not treated as
+    writes;
+  - a dump and restore re-inserts every row, so it fails the run closed.
+- The opt-in disposable-database test measures every one of these cases.
+
+**Which database the stack used.** Finding a case's session in a database is supporting evidence only: a copy taken
+after the run would contain it too. Both stacks are cloned from one source, so pre-existing rows prove nothing.
+The binding therefore needs all of these:
+
+- **The API's configured database.** Each case's signed application evidence carries the database the running API
+  process was started with: its effective `DATABASE_URL`, with process environment taking precedence over
+  `--env-file` and then `.env`, recorded by the voice tool as host, port and database only. It must equal that
+  stack's `fixtureDatabaseUrl`. The runner checks this at preflight, before any case, and the gate checks it again.
+- **Distinct servers.** Both observations of a stack must show the same server identity. The two stacks' identities
+  must differ, so two ports forwarding to one database are refused.
+- **Sessions.** Every case's session must be present and must have started within its case's window (±120 s
+  clock allowance).
+
+This shows how the API process was configured, not every connection it made. A process that changes its database
+after start-up is outside the claim.
 
 **Configuration.** Each stack in the private config sets `fixtureDatabaseUrl`: a loopback `postgresql://` URL naming
 that stack's own database (the two must differ). Prefer a read-only role:

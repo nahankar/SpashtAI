@@ -54,7 +54,7 @@ export async function runVoiceMatrix(profiles, preflight, runCase) {
     await runCase(voiceId(profile.scope, scenario.scenario), profile, scenario);
 }
 
-export function validateVoiceBundle(directory, profile, { commit, root, scenario }) {
+export function validateVoiceBundle(directory, profile, { commit, root, scenario, database }) {
   const files = walk(directory), workflows = files.filter(f => path.basename(f) === 'workflow.json');
   if (workflows.length !== 1) throw Error('Missing or duplicate voice workflow');
   const w = json(workflows[0]), b = profile.binding;
@@ -64,7 +64,10 @@ export function validateVoiceBundle(directory, profile, { commit, root, scenario
       JSON.stringify(w.scenarios) !== JSON.stringify(wanted.map(s => s.scenario)) ||
       !Array.isArray(w.preflight) || !w.preflight.length || w.preflight.some(item => item.ok !== true && item.advisory !== true))
     throw Error('Voice workflow binding, coverage or preflight did not pass');
-  validateVoiceApplication(w.application, { commit, root, ...b });
+  const app = validateVoiceApplication(w.application, { commit, root, ...b });
+  // Fail fast (before any case on a wrong database): the running API must use this stack's observed fixture database.
+  if (database && JSON.stringify(app.database) !== JSON.stringify(database))
+    throw Error(`The ${b.stack} API uses database ${app.database.port}/${app.database.database}, not the configured fixture database`);
   const reports = files.filter(f => path.basename(f) === 'report.json');
   let result = {};
   if (!scenario) {

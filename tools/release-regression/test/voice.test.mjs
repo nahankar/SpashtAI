@@ -26,7 +26,8 @@ function application(binding) {
     sourceDir:path.join(root,'apps',component==='api'?'server':component),
     processStartedAt:'2026-12-16T01:00:01Z',headMovedAt:'2026-12-16T01:00:00Z',
     endpoint:component==='web'?binding.target:binding.api,
-    targets:component==='web'?{VITE_API_BASE_URL:{value:binding.api}}:{LIVEKIT_URL:{value:binding.livekit},SERVER_URL:{value:binding.api}},
+    targets:component==='web'?{VITE_API_BASE_URL:{value:binding.api}}:{LIVEKIT_URL:{value:binding.livekit},SERVER_URL:{value:binding.api},
+      ...(component==='api'?{DATABASE_URL:{value:`postgresql://localhost:${binding.stack==='primary'?55601:55602}/spashtai_regression_voice`}}:{})},
     ...(component==='agent'?{recoveryFaultActive:false}:{})}));
 }
 function bundle(dir,profile,item) {

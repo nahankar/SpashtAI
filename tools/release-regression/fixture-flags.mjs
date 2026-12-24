@@ -1,14 +1,18 @@
 // Read-only observation of each static fixture stack's interview_conversation row, for signed release evidence.
 // Nothing here writes a flag. The release runner observes every stack before voice testing and before signing.
 //
-// Write detection: each observation records the row's Postgres `xmin` (the id of the transaction that wrote the
-// current row version) as well as `updatedAt`. Any committed UPDATE of the row, or a DELETE and re-INSERT,
-// produces a new row version with a newer xmin, including raw SQL that leaves updatedAt alone and a write that
-// puts back identical values. Row locks (SELECT ... FOR SHARE, used by access checks) do not change xmin. So
-// equal xmin values at both observations show that no committed write to that row happened in between.
-// Limits: it covers this row only. The grant set is compared as a digest of (userId, xmin) at both points, which
-// shows the set is identical then, but a grant added and removed again between the points leaves no trace.
-// Maintenance that rewrites tables (VACUUM FULL, CLUSTER, dump/restore) also changes xmin: that fails closed.
+// Write detection. Each observation reads, in ONE read-only REPEATABLE READ snapshot, the flag row's `xmin` (the id
+// of the transaction, or subtransaction, that created the visible row version), `updatedAt`, and each grant's
+// (userId, xmin). xmin is NOT a write counter or a history: several updates in one transaction leave one xmin, and a
+// transaction's intermediate states are never visible. What equal values do show: a committed UPDATE, or DELETE and
+// re-INSERT, creates a row version whose xmin is that writer's id, and a transaction that already committed the
+// version seen first cannot write again. So if both observations see the same xmin, no transaction that committed
+// between them created a new version of the row (raw SQL that leaves updatedAt alone, identical values and
+// change-and-revert, in one transaction or several, are all caught). Not covered: uncommitted or rolled-back writes
+// (never visible to the app); a grant added and removed again between the observations (the digest shows the set
+// only at both points); other tables; 32-bit transaction-id reuse, which needs about 4 billion transactions in
+// between. Row locks (FOR SHARE/UPDATE), VACUUM, VACUUM FREEZE, VACUUM FULL and CLUSTER keep xmin, and are not writes.
+// A dump/restore re-inserts rows (new xmin) and fails closed. The disposable-database test measures each case.
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
@@ -69,13 +73,14 @@ export function legacyRecovery(dir, identity) {
   return { records, locks };
 }
 
+const SESSION_SKEW_MS = 120_000;   // database container clock vs. the runner's clock
 const ISO = value => typeof value === 'string' && Number.isFinite(Date.parse(value));
 export const grantDigest = grants => sha256(JSON.stringify(grants.map(g => [String(g.userId), String(g.xmin)])));
 
 /**
  * Observes one stack. Throws FixtureFlagError when the row is unreadable, missing or not at the policy expectation,
  * when ownership is held (legacy advisory lock or live legacy lock), when a legacy record concerns this database,
- * or (with sessions) when any of the run's sessions is not in this database.
+ * or (with sessions: [{ sessionId, startedAt, endedAt }]) when a case's session is missing or started outside its case.
  */
 export async function observeStack({ stack, target, store, legacyDirectory = legacyRecoveryDirectory(), sessions = null }) {
   const expected = policy.fixtureFlag.expected[stack];
@@ -91,18 +96,26 @@ export async function observeStack({ stack, target, store, legacyDirectory = leg
   try { row = await store.readFlag(); } catch { throw new FixtureFlagError('unreadable', `Cannot read ${FLAG} from the ${stack} fixture database`); }
   if (!row) throw new FixtureFlagError('missing', `${FLAG} does not exist in the ${stack} fixture database`);
   if (!['hidden', 'enabled', 'disabled'].every(k => typeof row[k] === 'boolean') || typeof row.audience !== 'string' || !ISO(row.updatedAt) ||
-      !/^\d+$/.test(String(row.xmin)) || !Array.isArray(row.grants)) throw new FixtureFlagError('unreadable', `Unrecognized ${FLAG} row in the ${stack} fixture database`);
+      !/^\d+$/.test(String(row.xmin)) || !Array.isArray(row.grants) || !/^\d+$/.test(String(row.server?.systemIdentifier)) ||
+      !/^\d+$/.test(String(row.server?.databaseOid))) throw new FixtureFlagError('unreadable', `Unrecognized ${FLAG} row in the ${stack} fixture database`);
   const wrong = Object.keys(expected).filter(k => row[k] !== expected[k]);
   if (wrong.length) throw new FixtureFlagError('mismatch', `${FLAG} in the ${stack} fixture database has ${wrong.map(k => `${k}=${row[k]}`).join(', ')}; ` +
     `the policy requires ${Object.entries(expected).map(([k, v]) => `${k}=${v}`).join(', ')}. Correct the fixture (README), never during a run`);
-  const observation = { stack, database: target.identity, hidden: row.hidden, enabled: row.enabled, disabled: row.disabled, audience: row.audience,
+  const observation = { stack, database: target.identity,
+    server: { systemIdentifier: String(row.server.systemIdentifier), databaseOid: String(row.server.databaseOid) }, hidden: row.hidden, enabled: row.enabled, disabled: row.disabled, audience: row.audience,
     updatedAt: new Date(row.updatedAt).toISOString(), xmin: String(row.xmin), grantCount: row.grants.length, grants: grantDigest(row.grants) };
   if (sessions) {
-    let present;
-    try { present = await store.sessionsPresent(sessions); } catch { throw new FixtureFlagError('unreadable', `Cannot read sessions from the ${stack} fixture database`); }
-    if (present !== new Set(sessions).size) throw new FixtureFlagError('binding', `The ${stack} fixture database does not contain every session its voice cases created; ` +
-      'its fixtureDatabaseUrl is not the database that stack used');
-    observation.sessions = [...sessions].sort();
+      // Supporting evidence only (a later copy of the database would also contain them): every session row must exist
+    // here and have started inside its case's window. The API's configured database is bound separately (gate.mjs).
+    const ids = sessions.map(s => s.sessionId);
+    let rows;
+    try { rows = await store.sessions(ids); } catch { throw new FixtureFlagError('unreadable', `Cannot read sessions from the ${stack} fixture database`); }
+    const found = new Map(rows.map(r => [r.id, Date.parse(r.startedAt)]));
+    const outside = sessions.filter(s => { const at = found.get(s.sessionId);
+      return !Number.isFinite(at) || at < Date.parse(s.startedAt) - SESSION_SKEW_MS || at > Date.parse(s.endedAt) + SESSION_SKEW_MS; });
+    if (new Set(ids).size !== ids.length || outside.length) throw new FixtureFlagError('binding', `The ${stack} fixture database does not contain every session its voice ` +
+      `cases created, started during that case (${outside.map(s => s.sessionId).join(', ')}); its fixtureDatabaseUrl is not the database that stack used`);
+    observation.sessions = [...ids].sort();
   }
   return observation;
 }
@@ -112,7 +125,7 @@ export function assertUnchanged(before, after) {
   if (!before) throw new FixtureFlagError('missing', `No before-voice observation for ${after.stack}`);
   const fields = ['hidden', 'enabled', 'disabled', 'audience', 'updatedAt', 'xmin', 'grantCount', 'grants'];
   const changed = fields.filter(k => before[k] !== after[k]);
-  if (JSON.stringify(before.database) !== JSON.stringify(after.database)) changed.unshift('database');
+  if (JSON.stringify(before.database) !== JSON.stringify(after.database) || JSON.stringify(before.server) !== JSON.stringify(after.server)) changed.unshift('database');
   if (changed.length) throw new FixtureFlagError('changed', `${FLAG} in the ${after.stack} fixture database changed during the run (${changed.join(', ')}); no release may be signed`);
 }
 
@@ -123,21 +136,24 @@ export async function pgFixtureStore(url) {
   const db = new PrismaClient({ datasourceUrl: single.toString() });
   const [k0, k1] = LEGACY_LOCK_KEY;
   return {
-    async readFlag() {
-      const rows = await db.$queryRaw`SELECT hidden, enabled, disabled, audience::text AS audience, "updatedAt", xmin::text AS xmin FROM "PlatformFeatureFlag" WHERE feature = ${FLAG}`;
+    // One read-only REPEATABLE READ transaction: the row, its grants and the server identity come from one snapshot.
+    readFlag: () => db.$transaction(async tx => {
+      await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+      const rows = await tx.$queryRaw`SELECT hidden, enabled, disabled, audience::text AS audience, "updatedAt", xmin::text AS xmin FROM "PlatformFeatureFlag" WHERE feature = ${FLAG}`;
       if (rows.length !== 1) return null;
-      const grants = await db.$queryRaw`SELECT "userId", xmin::text AS xmin FROM "UserFeatureGrant" WHERE feature = ${FLAG} ORDER BY "userId"`;
+      const grants = await tx.$queryRaw`SELECT "userId", xmin::text AS xmin FROM "UserFeatureGrant" WHERE feature = ${FLAG} ORDER BY "userId"`;
+      const [server] = await tx.$queryRaw`SELECT system_identifier::text AS "systemIdentifier", (SELECT oid::text FROM pg_database WHERE datname = current_database()) AS "databaseOid" FROM pg_control_system()`;
       const r = rows[0];
-      return { hidden: r.hidden, enabled: r.enabled, disabled: r.disabled, audience: r.audience, updatedAt: r.updatedAt.toISOString(), xmin: r.xmin, grants };
-    },
+      return { hidden: r.hidden, enabled: r.enabled, disabled: r.disabled, audience: r.audience, updatedAt: r.updatedAt.toISOString(), xmin: r.xmin, grants, server };
+    }, { isolationLevel: 'RepeatableRead' }),
     async lockFree() {
       const [{ ok }] = await db.$queryRaw`SELECT pg_try_advisory_lock(${k0}::int4, ${k1}::int4) AS ok`;
       if (ok) await db.$queryRaw`SELECT pg_advisory_unlock(${k0}::int4, ${k1}::int4)`;
       return ok === true;
     },
-    async sessionsPresent(ids) {
-      const [{ n }] = await db.$queryRaw`SELECT count(*)::int AS n FROM "Session" WHERE id = ANY(${ids}::text[])`;
-      return n;
+    async sessions(ids) {
+      const rows = await db.$queryRaw`SELECT id, "startedAt" FROM "Session" WHERE id = ANY(${ids}::text[])`;
+      return rows.map(r => ({ id: r.id, startedAt: r.startedAt.toISOString() }));
     },
     close: () => db.$disconnect(),
   };

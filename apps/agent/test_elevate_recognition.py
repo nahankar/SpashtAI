@@ -39,6 +39,61 @@ class SupervisionScopeTests(unittest.TestCase):
         self.assertEqual(states, ["recovering", "ready"])
 
 
+class LastingFailureNoticeTests(unittest.IsolatedAsyncioTestCase):
+    """Supervision marks provider errors recoverable, so the session no longer reports a lasting recognizer failure by
+    itself: Elevate must tell the learner (SPEECH_INPUT_UNAVAILABLE), once, when recognition does not recover."""
+
+    def recognition(self, notices, after=0.05):
+        return ElevateRecognition(turn_index=lambda: 1, publish_state=lambda state: None,
+                                  report_unavailable=lambda: notices.append("SPEECH_INPUT_UNAVAILABLE"), notice_after=after)
+
+    async def test_unavailable_that_does_not_recover_is_reported_once(self):
+        notices = []
+        recognition = self.recognition(notices)
+        recognition.on_issue("unavailable", {"reason": "stream_error:AccessDeniedException"})
+        recognition.on_issue("unavailable", {"reason": "stream_error:AccessDeniedException"})
+        await asyncio.sleep(0.12)
+        self.assertEqual(notices, ["SPEECH_INPUT_UNAVAILABLE"])
+        self.assertTrue(recognition.reported_unavailable)
+        recognition.on_issue("recovered", {})
+        recognition.on_issue("unavailable", {"reason": "stream_ended"})
+        await asyncio.sleep(0.12)
+        self.assertEqual(notices, ["SPEECH_INPUT_UNAVAILABLE"])   # never repeated in one session
+
+    async def test_recovery_within_the_bound_reports_nothing(self):
+        notices = []
+        recognition = self.recognition(notices, after=0.1)
+        recognition.on_issue("unavailable", {"reason": "no_result_while_speaking"})
+        await asyncio.sleep(0.03)
+        recognition.on_issue("recovered", {})
+        await asyncio.sleep(0.15)
+        self.assertEqual(notices, [])
+
+    async def test_restarts_alone_never_report_and_the_default_bound_is_bounded(self):
+        notices = []
+        recognition = self.recognition(notices)
+        for _ in range(3):
+            recognition.on_issue("restarted", {"reason": "stream_ended", "replayedSeconds": 0.0, "lostSeconds": 0.0})
+        await asyncio.sleep(0.1)
+        self.assertEqual(notices, [])
+        import elevate_recognition
+        self.assertTrue(0 < elevate_recognition.UNAVAILABLE_NOTICE_SECONDS <= 30)
+
+    async def test_the_public_notice_carries_only_the_code(self):
+        from session_errors import publish_session_error
+        room = Mock()
+        room.local_participant.publish_data = AsyncMock()
+        await publish_session_error(room, "SPEECH_INPUT_UNAVAILABLE")
+        payload, = room.local_participant.publish_data.call_args.args
+        self.assertEqual(set(__import__("json").loads(payload)), {"type", "code", "timestamp"})
+        self.assertEqual(room.local_participant.publish_data.call_args.kwargs, {"topic": "lk.control", "reliable": True})
+
+    def test_the_live_session_wires_the_notice_to_the_learner(self):
+        source = open(main.__file__, encoding="utf-8").read()
+        self.assertIn("report_unavailable=_report_recognition_unavailable", source)
+        self.assertIn('publish_session_error(ctx.room, "SPEECH_INPUT_UNAVAILABLE")', source)
+
+
 class ElevateRealPluginTests(harness.RealPluginHarness):
     async def asyncSetUp(self):
         await super().asyncSetUp()

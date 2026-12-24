@@ -97,6 +97,53 @@ test('delete and re-insert of the row, and of a grant, are detected', async () =
   changed(before, await observe());
 });
 
+test('xmin identifies the last writing (sub)transaction, not a count: one transaction with several writes is one change', async () => {
+  const before = await observe();
+  const [{ top }] = await db.$transaction(async tx => {
+    await tx.$executeRaw`UPDATE "PlatformFeatureFlag" SET disabled = true WHERE feature = ${FLAG}`;
+    await tx.$executeRaw`UPDATE "PlatformFeatureFlag" SET disabled = false WHERE feature = ${FLAG}`;
+    await tx.$executeRaw`UPDATE "PlatformFeatureFlag" SET label = label WHERE feature = ${FLAG}`;
+    return tx.$queryRaw`SELECT txid_current()::text AS top`;
+  });
+  const after = await observe();
+  assert.equal(after.xmin, top, 'three updates in one transaction leave that transaction id, once');
+  changed(before, after);
+  // A write inside a savepoint carries the subtransaction id, which is still a new value.
+  const again = await observe();
+  await db.$transaction(async tx => { await tx.$executeRawUnsafe('SAVEPOINT s'); await tx.$executeRaw`UPDATE "PlatformFeatureFlag" SET hidden = hidden WHERE feature = ${FLAG}`; await tx.$executeRawUnsafe('RELEASE SAVEPOINT s'); });
+  changed(again, await observe());
+});
+
+test('maintenance keeps xmin and is not reported as a write: VACUUM FREEZE, VACUUM FULL and CLUSTER', async () => {
+  const before = await observe();
+  for (const sql of ['VACUUM (FREEZE) "PlatformFeatureFlag"', 'VACUUM (FREEZE) "UserFeatureGrant"', 'VACUUM FULL "PlatformFeatureFlag"', 'VACUUM FULL "UserFeatureGrant"', 'CLUSTER "PlatformFeatureFlag" USING "PlatformFeatureFlag_feature_key"'])
+    await db.$executeRawUnsafe(sql);
+  assertUnchanged(before, await observe());
+});
+
+test('an uncommitted or rolled-back write is never visible and leaves the row version as it was', async () => {
+  const before = await observe();
+  await assert.rejects(db.$transaction(async tx => { await tx.$executeRaw`UPDATE "PlatformFeatureFlag" SET disabled = true WHERE feature = ${FLAG}`; throw Error('rollback'); }), /rollback/);
+  assertUnchanged(before, await observe());
+});
+
+test('observations carry the server identity; the store reads in a read-only REPEATABLE READ transaction', async () => {
+  const o = await observe();
+  const [{ id, oid }] = await db.$queryRaw`SELECT system_identifier::text AS id, (SELECT oid::text FROM pg_database WHERE datname = current_database()) AS oid FROM pg_control_system()`;
+  assert.deepEqual(o.server, { systemIdentifier: id, databaseOid: oid });
+  // The same transaction shape as pgFixtureStore.readFlag: one snapshot for every statement, and writes are refused.
+  await db.$transaction(async tx => {
+    await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+    const [{ level }] = await tx.$queryRaw`SELECT current_setting('transaction_isolation') AS level`;
+    assert.equal(level, 'repeatable read');
+    const [{ a }] = await tx.$queryRaw`SELECT pg_current_snapshot()::text AS a`;
+    await db.$executeRaw`UPDATE "PlatformFeatureFlag" SET label = label WHERE feature = ${FLAG}`;   // a concurrent commit
+    const [{ b }] = await tx.$queryRaw`SELECT pg_current_snapshot()::text AS b`;
+    assert.equal(a, b, 'later statements still read the first snapshot');
+    await assert.rejects(tx.$executeRaw`UPDATE "PlatformFeatureFlag" SET label = label WHERE feature = ${FLAG}`, /read-only transaction/);
+  }, { isolationLevel: 'RepeatableRead' }).catch(error => { if (!/read-only transaction/.test(String(error))) throw error; });
+});
+
 test('documented limit: a grant added and removed between the two observations leaves no trace', async () => {
   const before = await observe();
   await db.userFeatureGrant.create({ data: { userId: users[1].id, feature: FLAG } });
@@ -142,8 +189,11 @@ test('the legacy advisory lock held by another session blocks; the check itself 
 
 test('the pre-sign observation requires every session the stack created to be in its database', async () => {
   const sessions = await Promise.all([0, 1].map(() => db.session.create({ data: { userId: users[0].id, module: 'interview', workspaceId: workspace.id, workspaceKind: 'ORGANIZATION' } })));
-  const ids = sessions.map(s => s.id);
-  assert.deepEqual((await observe({ sessions: ids })).sessions, [...ids].sort());
-  await assert.rejects(observe({ sessions: [...ids, 'session_from_another_stack'] }), e => e.code === 'binding');
+  const ids = sessions.map(s => s.id), window = id => ({ sessionId: id, startedAt: new Date(Date.now() - 60_000).toISOString(), endedAt: new Date().toISOString() });
+  assert.deepEqual((await observe({ sessions: ids.map(window) })).sessions, [...ids].sort());
+  await assert.rejects(observe({ sessions: [...ids.map(window), window('session_from_another_stack')] }), e => e.code === 'binding');
+  // A session that exists but started long before its case (for example in a copied database) does not bind.
+  await db.session.update({ where: { id: ids[0] }, data: { startedAt: new Date(Date.now() - 86_400_000) } });
+  await assert.rejects(observe({ sessions: ids.map(window) }), e => e.code === 'binding');
   await db.session.deleteMany({ where: { id: { in: ids } } });
 });

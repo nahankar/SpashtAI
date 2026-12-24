@@ -94,7 +94,7 @@ try {
     const args = voiceArgs(profile, scenario ? [scenario] : profile.scope.scenarios,
       { root, output: evidence, preflight: !scenario });
     await stage(id, npm, args, tool,
-      () => validateVoiceBundle(evidence, profile, { commit, root, scenario }),
+      () => validateVoiceBundle(evidence, profile, { commit, root, scenario, database: fixtures[profile.scope.stack].identity }),
       scenario ? 30 * 60_000 : 10 * 60_000);
   };
   // Read-only fixture-flag observations of every stack (fixture-flags.mjs): nothing changes the flag during a run.
@@ -103,7 +103,7 @@ try {
     for (const stack of STACKS) {
       const store = await pgFixtureStore(fixtures[stack].url);
       try {
-        const sessions = phase === 'before-signing' ? report.stages.filter(s => s.voice?.scenario && s.voice.stack === stack).map(s => s.voice.sessionId) : null;
+        const sessions = phase === 'before-signing' ? report.stages.filter(s => s.voice?.scenario && s.voice.stack === stack).map(s => ({ sessionId: s.voice.sessionId, startedAt: s.voice.startedAt, endedAt: s.voice.endedAt })) : null;
         const observation = await observeStack({ stack, target: fixtures[stack], store, sessions });
         if (phase === 'before-signing') assertUnchanged(report.fixtureFlags.find(e => e.phase === 'before-voice' && e.stack === stack), observation);
         report.fixtureFlags.push({ phase, checkedAt: new Date().toISOString(), ...observation });

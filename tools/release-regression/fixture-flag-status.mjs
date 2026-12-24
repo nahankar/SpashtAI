@@ -45,7 +45,7 @@ for (const stack of STACKS) {
     if (!row) s.problems.push(`${FLAG} row does not exist`);
     else {
       s.observed = { hidden: row.hidden, enabled: row.enabled, disabled: row.disabled, audience: row.audience, updatedAt: row.updatedAt, xmin: row.xmin,
-        grantCount: row.grants.length, grants: grantDigest(row.grants) };
+        grantCount: row.grants.length, grants: grantDigest(row.grants), server: row.server };
       for (const k of Object.keys(expected)) if (row[k] !== expected[k]) s.problems.push(`${k} is ${row[k]}; the policy requires ${expected[k]}`);
     }
   } catch (error) { s.problems.push(`cannot read the fixture database (${error.code ?? error.name})`); }
